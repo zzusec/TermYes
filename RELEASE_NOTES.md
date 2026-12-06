@@ -1,3 +1,19 @@
+# TermYes v1.6.44
+
+## 简体中文
+
+- 修复终端卡住与 TUI 重绘错乱问题：消除定时跟进排布在已对齐窗口上的重复 `force` 重写，仅在实际边界偏离目标时才写回 `bounds`，并预编译缓存窗口快照 AppleScript，避免连续多轮 `SIGWINCH` 与同步 AppleEvent 阻塞 `Terminal.app` 主线程及输入法上下文。
+- 修复关闭确认面板与辅助窗口触发的自动化死循环：在窗口快照中安全跳过不含 `tabs` 属性的确认弹窗、设置与检查器窗口，并对在屏非标签窗口限制快照重试次数，消除 `NSUnknownKeyException` 报错及高频 AppleScript 重试风暴。
+- 修复应用切换瞬间误判终端退出导致的自愈与角标失效：当 `NSRunningApplication` 在切换焦点瞬间返回空但进程仍存活时保留窗口基线与永久角标；物理尺寸收敛时同步锁定锚点避免对齐状态反复跳变，并消除被遮挡角标每 0.2 秒重复发送 `orderOut` 的 WindowServer 请求。
+- 新增应用切换瞬态容错、非标签弹窗静默收敛、无变更跳过 `bounds` 写回及遮挡角标幂等隐藏回归测试。
+
+## English
+
+- Fix Terminal freezes and TUI redraw corruption: skip follow-up scheduled `force` passes when Window Server bounds already match expected packed frames, avoid redundant `set bounds` writes on unchanged windows, and cache the compiled snapshot AppleScript to prevent multi-pass `SIGWINCH` and synchronous AppleEvent main-thread stalls.
+- Fix automation retry storms on close-confirmation sheets and utility windows: guard `tabs` inspection on non-tab windows without masking `-1743` permission denials, and quiesce polling after bounded incomplete-snapshot retries while dialogs remain onscreen.
+- Preserve tracking and window badges across transient `NSRunningApplication` lookup blips during app switches (`SETFRONT`), lock converged physical-limit origins without toggling alignment state, and avoid redundant `orderOut` WindowServer calls on already-hidden badges.
+- Add automated regressions for transient app-switch lookup misses, non-tab sheet resilience, idempotent follow-up passes, and idempotent badge hiding.
+
 # TermYes v1.6.43
 
 ## 简体中文

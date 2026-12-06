@@ -104,6 +104,28 @@ struct WindowBadgeTests {
         let cocoa = WindowBadgeTracker.cocoaFrame(fromTopLeft: CGRect(x: 692, y: 34, width: 20, height: 20), primaryScreenMaxY: 900)
         expect(cocoa == CGRect(x: 692, y: 846, width: 20, height: 20), "Top-left to AppKit frame conversion must place badge inside titlebar")
 
-        print("Window badge tests passed (stable ①②③ assignment, green active focus state, rotation invariance, gap reuse, continue exclusion, Z-order occlusion, coordinate mapping).")
+        // 6. Obscured panels that are already ordered out must not trigger redundant WindowServer orderOut calls on every poll.
+        let initialOrderOut = WindowBadgeTracker.panelsToOrderOut(
+            panelVisibilityByID: [103: true, 101: true, 104: true],
+            visibleWindowIDs: [103, 104]
+        )
+        expect(initialOrderOut == [101], "Newly obscured visible badge panel must be ordered out once")
+        let repeatedOrderOut = WindowBadgeTracker.panelsToOrderOut(
+            panelVisibilityByID: [103: true, 101: false, 104: true],
+            visibleWindowIDs: [103, 104]
+        )
+        expect(repeatedOrderOut.isEmpty, "Already-hidden obscured badge panels must not emit repeated orderOut RPCs")
+        expect(
+            WindowBadgeTracker.framesNearlyEqual(
+                CGRect(x: 692, y: 846, width: 20, height: 20),
+                CGRect(x: 692.2, y: 846.1, width: 20, height: 20)
+            ) && !WindowBadgeTracker.framesNearlyEqual(
+                CGRect(x: 692, y: 846, width: 20, height: 20),
+                CGRect(x: 694, y: 846, width: 20, height: 20)
+            ),
+            "Sub-pixel identical badge frames must skip setFrame while real moves update immediately"
+        )
+
+        print("Window badge tests passed (stable ①②③ assignment, green active focus state, rotation invariance, gap reuse, continue exclusion, Z-order occlusion, idempotent orderOut, coordinate mapping).")
     }
 }

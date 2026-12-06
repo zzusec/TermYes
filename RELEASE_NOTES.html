@@ -1,7 +1,22 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>RELEASE_NOTES - TermYes</title><style>
 body{max-width:960px;margin:40px auto;padding:0 24px;color:#202124;background:#fff;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:#075ab5}img{max-width:100%}pre{padding:16px;background:#f2f4f6;overflow:auto}code{font-size:.9em}table{border-collapse:collapse;width:100%;margin:20px 0}th,td{padding:8px 12px;border:1px solid #cdd2d8;text-align:left}h1,h2,h3{line-height:1.3}blockquote{margin-left:0;padding-left:20px;border-left:3px solid #adb5bd}@media print{body{max-width:none;margin:0;padding:0;font-size:11pt}pre{white-space:pre-wrap}a{color:inherit}h1,h2,h3{break-after:avoid}tr,img,pre{break-inside:avoid}}
-</style></head><body><h1>TermYes v1.6.43</h1>
+</style></head><body><h1>TermYes v1.6.44</h1>
+<h2>简体中文</h2>
+<ul>
+<li>修复终端卡住与 TUI 重绘错乱问题：消除定时跟进排布在已对齐窗口上的重复 <code>force</code> 重写，仅在实际边界偏离目标时才写回 <code>bounds</code>，并预编译缓存窗口快照 AppleScript，避免连续多轮 <code>SIGWINCH</code> 与同步 AppleEvent 阻塞 <code>Terminal.app</code> 主线程及输入法上下文。</li>
+<li>修复关闭确认面板与辅助窗口触发的自动化死循环：在窗口快照中安全跳过不含 <code>tabs</code> 属性的确认弹窗、设置与检查器窗口，并对在屏非标签窗口限制快照重试次数，消除 <code>NSUnknownKeyException</code> 报错及高频 AppleScript 重试风暴。</li>
+<li>修复应用切换瞬间误判终端退出导致的自愈与角标失效：当 <code>NSRunningApplication</code> 在切换焦点瞬间返回空但进程仍存活时保留窗口基线与永久角标；物理尺寸收敛时同步锁定锚点避免对齐状态反复跳变，并消除被遮挡角标每 0.2 秒重复发送 <code>orderOut</code> 的 WindowServer 请求。</li>
+<li>新增应用切换瞬态容错、非标签弹窗静默收敛、无变更跳过 <code>bounds</code> 写回及遮挡角标幂等隐藏回归测试。</li>
+</ul>
+<h2>English</h2>
+<ul>
+<li>Fix Terminal freezes and TUI redraw corruption: skip follow-up scheduled <code>force</code> passes when Window Server bounds already match expected packed frames, avoid redundant <code>set bounds</code> writes on unchanged windows, and cache the compiled snapshot AppleScript to prevent multi-pass <code>SIGWINCH</code> and synchronous AppleEvent main-thread stalls.</li>
+<li>Fix automation retry storms on close-confirmation sheets and utility windows: guard <code>tabs</code> inspection on non-tab windows without masking <code>-1743</code> permission denials, and quiesce polling after bounded incomplete-snapshot retries while dialogs remain onscreen.</li>
+<li>Preserve tracking and window badges across transient <code>NSRunningApplication</code> lookup blips during app switches (<code>SETFRONT</code>), lock converged physical-limit origins without toggling alignment state, and avoid redundant <code>orderOut</code> WindowServer calls on already-hidden badges.</li>
+<li>Add automated regressions for transient app-switch lookup misses, non-tab sheet resilience, idempotent follow-up passes, and idempotent badge hiding.</li>
+</ul>
+<h1>TermYes v1.6.43</h1>
 <h2>简体中文</h2>
 <ul>
 <li>当前激活窗口角标高亮为绿色：当 <code>Terminal.app</code> 处于前台操作状态时，根据 Window Server Z-order 与工作区应用切换通知实时识别当前拥有焦点的终端窗口，将其右上角圆圈角标（<code>①</code>、<code>②</code>、<code>③</code>…）高亮为绿色，其余非焦点窗口与切换到其他应用时保持深灰底色，直观标示当前正在操作的终端窗口。</li>

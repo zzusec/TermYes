@@ -1,5 +1,6 @@
 @preconcurrency import AppKit
 import Combine
+import Darwin
 import os
 
 @MainActor
@@ -62,6 +63,11 @@ final class TerminalManager: NSObject, ObservableObject {
         let screenFrame: CGRect
     }
 
+    private struct IncompleteSnapshotSignature: Equatable {
+        let candidateIDs: Set<Int>
+        let liveIDs: Set<Int>
+    }
+
     private var continueWindowIDs: [ContinueAgent: Int] = [:]
     private var lastTiledWindowIDs: [Int] = []
     private var lastWindowServerCandidateIDs: Set<Int>?
@@ -70,6 +76,12 @@ final class TerminalManager: NSObject, ObservableObject {
     private var settledTiledBounds: [Int: CGRect] = [:]
     private var lastAttemptedDriftSignature: DriftSignature?
     private var consecutiveUnchangedDriftAttempts = 0
+    private var lastIncompleteSnapshotSignature: IncompleteSnapshotSignature?
+    private var consecutiveIncompleteSnapshotCount = 0
+    private var tilePassGeneration: UInt64 = 0
+    private var workspacePollGeneration: UInt64 = 0
+    private var lastKnownTerminalPID: pid_t = 0
+    private var cachedSnapshotScript: NSAppleScript?
     private var lastLayoutWriteTime: Date = .distantPast
     private var needsEnvironmentRetile = false
     private var orderedWindowIDs: [Int] = []
@@ -86,6 +98,8 @@ final class TerminalManager: NSObject, ObservableObject {
     private let visibleFrame: (() -> CGRect?)?
     private let primaryScreenMaxY: (() -> CGFloat?)?
     private let mouseButtonsPressed: (() -> Bool)?
+    private let terminalProcessSnapshot: (() -> (pid: pid_t, isHidden: Bool, isActive: Bool)?)?
+    private let processAlive: ((pid_t) -> Bool)?
 
     init(
         scriptExecutor: ((String) -> (NSAppleEventDescriptor, NSDictionary?))? = nil,
@@ -94,6 +108,8 @@ final class TerminalManager: NSObject, ObservableObject {
         visibleFrame: (() -> CGRect?)? = nil,
         primaryScreenMaxY: (() -> CGFloat?)? = nil,
         mouseButtonsPressed: (() -> Bool)? = nil,
+        terminalProcessSnapshot: (() -> (pid: pid_t, isHidden: Bool, isActive: Bool)?)? = nil,
+        processAlive: ((pid_t) -> Bool)? = nil,
         layoutSettleGraceInterval: TimeInterval? = nil,
         rendersBadges: Bool? = nil
     ) {
@@ -101,12 +117,15 @@ final class TerminalManager: NSObject, ObservableObject {
             || windowServerSnapshot != nil
             || windowServerDetails != nil
             || visibleFrame != nil
+            || terminalProcessSnapshot != nil
         self.scriptExecutor = scriptExecutor
         self.windowServerSnapshot = windowServerSnapshot
         self.windowServerDetails = windowServerDetails
         self.visibleFrame = visibleFrame
         self.primaryScreenMaxY = primaryScreenMaxY
         self.mouseButtonsPressed = mouseButtonsPressed
+        self.terminalProcessSnapshot = terminalProcessSnapshot
+        self.processAlive = processAlive
         self.layoutSettleGraceInterval = layoutSettleGraceInterval ?? (isInjectedTestInstance ? 0 : 0.24)
         self.badgeController = WindowBadgeController(rendersPanels: rendersBadges ?? !isInjectedTestInstance)
         super.init()
@@ -233,6 +252,7 @@ final class TerminalManager: NSObject, ObservableObject {
 
     func hideDashboard(activateManager: Bool = true) {
         dashboardRequested = false
+        tilePassGeneration &+= 1
         isTerminalCurrentlyActive = false
         badgeController.clearVisibleBadges()
         resetAlignmentBaseline()
@@ -362,11 +382,15 @@ final class TerminalManager: NSObject, ObservableObject {
         workspaceObservers = appSwitchNames.map { name in
             wsCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
                 Task { @MainActor in
-                    guard TerminalManager.shared.pollTimer != nil else { return }
-                    TerminalManager.shared.pollTerminalState()
+                    let manager = TerminalManager.shared
+                    guard manager.pollTimer != nil else { return }
+                    manager.workspacePollGeneration &+= 1
+                    let generation = manager.workspacePollGeneration
+                    manager.pollTerminalState()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                        guard TerminalManager.shared.pollTimer != nil else { return }
-                        TerminalManager.shared.pollTerminalState()
+                        guard manager.pollTimer != nil,
+                              manager.workspacePollGeneration == generation else { return }
+                        manager.pollTerminalState()
                     }
                 }
             }
@@ -391,6 +415,8 @@ final class TerminalManager: NSObject, ObservableObject {
         settledTiledBounds = [:]
         lastAttemptedDriftSignature = nil
         consecutiveUnchangedDriftAttempts = 0
+        lastIncompleteSnapshotSignature = nil
+        consecutiveIncompleteSnapshotCount = 0
         updateAlignmentState(true)
     }
 
@@ -402,21 +428,62 @@ final class TerminalManager: NSObject, ObservableObject {
     private func resumePolling() {
         guard pollTimer == nil else { return }
         lastWindowServerCandidateIDs = nil
+        lastIncompleteSnapshotSignature = nil
+        consecutiveIncompleteSnapshotCount = 0
         startPolling()
     }
 
-    @objc private func pollTerminalState() {
-        guard let terminal = terminalApplication() else {
-            updateWindowCount(0)
-            lastTiledWindowIDs = []
-            isTerminalCurrentlyActive = false
-            resetAlignmentBaseline()
-            badgeController.resetAll()
-            if dashboardRequested { updatePhase(.terminalNotRunning) }
+    @objc func pollTerminalState() {
+        if let terminalProcessSnapshot {
+            if let state = terminalProcessSnapshot() {
+                if state.pid > 0 { lastKnownTerminalPID = state.pid }
+                pollTerminalWindows(isHidden: state.isHidden, isActive: state.isActive)
+            } else if lastKnownTerminalPID > 0, isProcessAlive(lastKnownTerminalPID) {
+                logger.debug("Skipping transient empty NSRunningApplication lookup for live Terminal pid")
+                return
+            } else {
+                handleTerminalProcessTerminated()
+            }
             return
         }
 
+        guard let terminal = terminalApplication() else {
+            if lastKnownTerminalPID > 0, isProcessAlive(lastKnownTerminalPID) {
+                logger.debug("Skipping transient empty NSRunningApplication lookup for live Terminal pid")
+                return
+            }
+            handleTerminalProcessTerminated()
+            return
+        }
+
+        lastKnownTerminalPID = terminal.processIdentifier
         pollTerminalWindows(isHidden: terminal.isHidden, isActive: terminal.isActive)
+    }
+
+    private func handleTerminalProcessTerminated() {
+        lastKnownTerminalPID = 0
+        tilePassGeneration &+= 1
+        updateWindowCount(0)
+        lastTiledWindowIDs = []
+        lastWindowServerCandidateIDs = nil
+        lastTiledScreenFrame = nil
+        lastIncompleteSnapshotSignature = nil
+        consecutiveIncompleteSnapshotCount = 0
+        isTerminalCurrentlyActive = false
+        resetAlignmentBaseline()
+        badgeController.resetAll()
+        if dashboardRequested { updatePhase(.terminalNotRunning) }
+    }
+
+    private func isProcessAlive(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        if let processAlive {
+            return processAlive(pid)
+        }
+        if kill(pid, 0) == 0 {
+            return true
+        }
+        return errno == EPERM
     }
 
     func pollTerminalWindows(isHidden: Bool, isActive: Bool) {
@@ -424,6 +491,7 @@ final class TerminalManager: NSObject, ObservableObject {
 
         if isHidden {
             dashboardRequested = false
+            tilePassGeneration &+= 1
             badgeController.clearVisibleBadges()
             resetAlignmentBaseline()
             updatePhase(.hidden)
@@ -447,20 +515,29 @@ final class TerminalManager: NSObject, ObservableObject {
 
         guard let snapshot = readWindowServerSnapshot() else { return }
 
-        if snapshot.candidateIDs != lastWindowServerCandidateIDs {
+        let needsInitialLayout = lastTiledWindowIDs.isEmpty
+            && !snapshot.candidateIDs.isEmpty
+            && consecutiveIncompleteSnapshotCount < 3
+        if snapshot.candidateIDs != lastWindowServerCandidateIDs || needsInitialLayout {
             needsEnvironmentRetile = false
             guard tileTerminalWindows(force: false, restoreMinimized: false) else {
-                if pollTimer != nil {
+                if pollTimer != nil, consecutiveIncompleteSnapshotCount <= 1 {
+                    let generation = tilePassGeneration
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-                        guard let self, self.dashboardRequested, self.pollTimer != nil else { return }
+                        guard let self, self.dashboardRequested, self.pollTimer != nil,
+                              self.tilePassGeneration == generation else { return }
                         _ = self.tileTerminalWindows(force: false, restoreMinimized: false)
                     }
                 }
                 return
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-                guard let self, self.dashboardRequested else { return }
-                self.tileTerminalWindows(force: true, restoreMinimized: false)
+            if pollTimer != nil {
+                let generation = tilePassGeneration
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                    guard let self, self.dashboardRequested, self.pollTimer != nil,
+                          self.tilePassGeneration == generation else { return }
+                    self.reconcileScheduledTilePass(restoreMinimized: false)
+                }
             }
             return
         }
@@ -598,9 +675,10 @@ final class TerminalManager: NSObject, ObservableObject {
             consecutiveUnchangedDriftAttempts += 1
             if consecutiveUnchangedDriftAttempts >= 2 {
                 // Window reached a physical Terminal cell/font-size limit that cannot fit closer;
-                // lock current bounds to prevent endless AppleScript rewrites.
+                // lock current bounds to prevent endless AppleScript rewrites or alignment flip-flops.
                 for (id, actual) in zip(lastTiledWindowIDs, actualFrames) {
                     settledTiledBounds[id] = actual
+                    expectedPackedBounds[id] = actual
                 }
                 updateAlignmentState(true)
                 return
@@ -686,6 +764,8 @@ final class TerminalManager: NSObject, ObservableObject {
     }
 
     private func scheduleTilePasses(afterUnhide: Bool = false) {
+        tilePassGeneration &+= 1
+        let generation = tilePassGeneration
         lastTiledWindowIDs = []
         resetAlignmentBaseline()
         let passes: [(delay: TimeInterval, restoreMinimized: Bool)]
@@ -697,9 +777,50 @@ final class TerminalManager: NSObject, ObservableObject {
         }
         for pass in passes {
             DispatchQueue.main.asyncAfter(deadline: .now() + pass.delay) { [weak self] in
-                guard let self, self.dashboardRequested else { return }
-                self.tileTerminalWindows(force: true, restoreMinimized: pass.restoreMinimized)
+                guard let self, self.dashboardRequested, self.tilePassGeneration == generation else { return }
+                if pass.restoreMinimized {
+                    self.tileTerminalWindows(force: true, restoreMinimized: true)
+                } else {
+                    self.reconcileScheduledTilePass(restoreMinimized: false)
+                }
             }
+        }
+    }
+
+    func reconcileScheduledTilePass(restoreMinimized: Bool) {
+        guard dashboardRequested, let snapshot = readWindowServerSnapshot() else { return }
+        if snapshot.candidateIDs != lastWindowServerCandidateIDs || lastTiledWindowIDs.isEmpty {
+            _ = tileTerminalWindows(force: true, restoreMinimized: restoreMinimized)
+            return
+        }
+        if isCurrentSnapshotAlignedWithExpected(snapshot) {
+            refreshVisibleBadges(with: snapshot)
+            evaluateAlignmentAndHealIfNeeded(snapshot: snapshot)
+            return
+        }
+        _ = tileTerminalWindows(force: true, restoreMinimized: restoreMinimized)
+    }
+
+    private func isCurrentSnapshotAlignedWithExpected(_ snapshot: WindowServerSnapshot) -> Bool {
+        let count = lastTiledWindowIDs.count
+        guard count > 0, let screenFrame = currentTargetVisibleFrame() else { return false }
+        if let lastTiledScreenFrame, !Self.framesMatch(screenFrame, lastTiledScreenFrame, tolerance: 0.5) {
+            return false
+        }
+        let actualFrames = lastTiledWindowIDs.compactMap { snapshot.boundsByID[$0] }
+        guard actualFrames.count == count else { return false }
+        if count == 1 {
+            return true
+        }
+        let slotFrames = GridLayout.clockwiseFrames(count: count, within: screenFrame, gap: 0)
+            .map(accessibilityFrame(from:))
+        guard slotFrames.count == count else { return false }
+        return lastTiledWindowIDs.enumerated().allSatisfy { index, id in
+            let actual = actualFrames[index]
+            if let packed = expectedPackedBounds[id] {
+                return Self.framesMatch(actual, packed, tolerance: 2.0)
+            }
+            return Self.matchesGridSlot(actual: actual, slot: slotFrames[index])
         }
     }
 
@@ -710,13 +831,30 @@ final class TerminalManager: NSObject, ObservableObject {
 
         let allLiveIDs = liveWindows.map(\.id)
         let allLiveSet = Set(allLiveIDs)
-        // Terminal can briefly omit a still-visible window from its AppleScript list.
-        // Every pass, including delayed/hotkey passes, must wait for a complete snapshot.
-        // Do not change the saved order or cache a partial snapshot: polling must retry it.
+        // Terminal can briefly omit a still-visible window from its AppleScript list, and
+        // auxiliary windows (alert sheets, Settings, Inspector) appear onscreen without tabs.
+        // Wait briefly for materializing windows, then quiesce persistent non-tab windows
+        // until WindowServer candidates change without shrinking the current layout.
         guard snapshot.candidateIDs.isSubset(of: allLiveSet) else {
-            lastWindowServerCandidateIDs = nil
+            let signature = IncompleteSnapshotSignature(
+                candidateIDs: snapshot.candidateIDs,
+                liveIDs: allLiveSet
+            )
+            if signature == lastIncompleteSnapshotSignature {
+                consecutiveIncompleteSnapshotCount += 1
+            } else {
+                lastIncompleteSnapshotSignature = signature
+                consecutiveIncompleteSnapshotCount = 1
+            }
+            if consecutiveIncompleteSnapshotCount >= 3 {
+                lastWindowServerCandidateIDs = snapshot.candidateIDs
+            } else {
+                lastWindowServerCandidateIDs = nil
+            }
             return false
         }
+        lastIncompleteSnapshotSignature = nil
+        consecutiveIncompleteSnapshotCount = 0
         let targetIDs = targetWindowIDs(
             from: liveWindows,
             onScreenIDs: snapshot.onScreenIDs,
@@ -974,8 +1112,13 @@ final class TerminalManager: NSObject, ObservableObject {
                     if not (visible of currentWindow) then
                         set visible of currentWindow to true
                     end if
-                    set bounds of currentWindow to item i of targetBounds
-                    set end of appliedBounds to bounds of currentWindow
+                    set currentBounds to bounds of currentWindow
+                    set desiredBounds to item i of targetBounds
+                    if currentBounds is not desiredBounds then
+                        set bounds of currentWindow to desiredBounds
+                        set currentBounds to bounds of currentWindow
+                    end if
+                    set end of appliedBounds to currentBounds
                 else if visible of currentWindow then
                     set visible of currentWindow to false
                 end if
@@ -1107,32 +1250,41 @@ final class TerminalManager: NSObject, ObservableObject {
         readTerminalWindowStates()?.map(\.id)
     }
 
-    func readTerminalWindowStates() -> [TerminalWindowState]? {
-        // Terminal retains closed windows with no tabs and stale references with no ID.
-        // Read IDs first: asking a stale reference for its tabs fails the entire snapshot.
-        let source = """
-        set liveWindowIDs to {}
-        tell application id "com.apple.Terminal"
-            repeat with currentWindow in windows
-                try
-                    set currentID to id of currentWindow
-                    if class of currentID is integer then
-                        if currentID > 0 then
+    private static let windowSnapshotScriptSource = """
+    set liveWindowIDs to {}
+    tell application id "com.apple.Terminal"
+        repeat with currentWindow in windows
+            try
+                set currentID to id of currentWindow
+                if class of currentID is integer then
+                    if currentID > 0 then
+                        try
                             if (count of tabs of currentWindow) > 0 then
                                 set end of liveWindowIDs to {currentID, visible of currentWindow, miniaturized of currentWindow}
                             else if visible of currentWindow then
                                 set visible of currentWindow to false
                             end if
-                        end if
+                        on error tabErrorMessage number tabErrorNumber
+                            if tabErrorNumber is -1743 then error tabErrorMessage number tabErrorNumber
+                        end try
                     end if
-                on error messageText number errorNumber
-                    if errorNumber is not -1728 and errorNumber is not -1719 then error messageText number errorNumber
-                end try
-            end repeat
-        end tell
-        return liveWindowIDs
-        """
-        guard let result = executeAppleScript(source) else { return nil }
+                end if
+            on error messageText number errorNumber
+                if errorNumber is not -1728 and errorNumber is not -1719 then error messageText number errorNumber
+            end try
+        end repeat
+    end tell
+    return liveWindowIDs
+    """
+
+    func readTerminalWindowStates() -> [TerminalWindowState]? {
+        // Terminal retains closed windows with no tabs, stale references with no ID, and
+        // auxiliary windows (alert sheets, Settings, Inspector) without a tabs property.
+        // Read IDs first so stale references skip cleanly, and guard tab queries separately.
+        guard let result = executeAppleScript(
+            Self.windowSnapshotScriptSource,
+            useCachedSnapshotScript: true
+        ) else { return nil }
         guard result.numberOfItems > 0 else { return [] }
         // Terminal lists windows that are still materializing; their id comes back as
         // `missing value` and would otherwise occupy a tile that no window can fill.
@@ -1190,12 +1342,27 @@ final class TerminalManager: NSObject, ObservableObject {
         return orderedWindowIDs.filter { targetSet.contains($0) }
     }
 
-    private func executeAppleScript(_ source: String) -> NSAppleEventDescriptor? {
+    private func executeAppleScript(_ source: String, useCachedSnapshotScript: Bool = false) -> NSAppleEventDescriptor? {
         var errorInfo: NSDictionary?
         let result: NSAppleEventDescriptor
         logger.debug("Executing Terminal automation script")
         if let scriptExecutor {
             (result, errorInfo) = scriptExecutor(source)
+        } else if useCachedSnapshotScript {
+            let script: NSAppleScript
+            if let existing = cachedSnapshotScript {
+                script = existing
+            } else {
+                guard let compiled = NSAppleScript(source: source) else {
+                    updatePhase(.error("无法创建 Terminal 自动化脚本"))
+                    return nil
+                }
+                var compileError: NSDictionary?
+                _ = compiled.compileAndReturnError(&compileError)
+                cachedSnapshotScript = compiled
+                script = compiled
+            }
+            result = script.executeAndReturnError(&errorInfo)
         } else {
             guard let script = NSAppleScript(source: source) else {
                 updatePhase(.error("无法创建 Terminal 自动化脚本"))
@@ -1223,8 +1390,18 @@ final class TerminalManager: NSObject, ObservableObject {
     }
 
     private func terminalApplication() -> NSRunningApplication? {
-        NSRunningApplication.runningApplications(withBundleIdentifier: terminalBundleIdentifier)
-            .first(where: { !$0.isTerminated })
+        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: terminalBundleIdentifier)
+            .first(where: { !$0.isTerminated }) {
+            lastKnownTerminalPID = running.processIdentifier
+            return running
+        }
+        if lastKnownTerminalPID > 0,
+           let byPID = NSRunningApplication(processIdentifier: lastKnownTerminalPID),
+           byPID.bundleIdentifier == terminalBundleIdentifier,
+           !byPID.isTerminated {
+            return byPID
+        }
+        return nil
     }
 
     private func accessibilityFrame(from cocoaFrame: CGRect) -> CGRect {

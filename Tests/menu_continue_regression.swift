@@ -22,6 +22,7 @@ struct MenuContinueRegression {
         terminalLayoutSnapshots()
         terminalPollingLifecycle()
         realtimeAlignmentAndBadges()
+        terminalResilienceRegressions()
         shortcutFailures()
         try await scheduledContinue()
         try receiptValidation()
@@ -180,6 +181,7 @@ struct MenuContinueRegression {
         expect(scripts.last?.contains("try") == false, "Layout must not silently report success after per-window errors")
         expect(scripts.last?.contains("if (count of tabs of currentWindow) > 0 then") == true, "Layout must recheck tabs before showing a window that may have closed after the snapshot")
         expect(scripts.last?.contains("if not (visible of currentWindow) then") == true && scripts.last?.contains("if miniaturized of currentWindow then") == true, "Layout must not unconditionally re-show already-visible windows above frontmost apps")
+        expect(scripts.last?.contains("if currentBounds is not desiredBounds then") == true, "Layout must skip set bounds on windows already at their target bounds to avoid spurious SIGWINCH reflows")
         expect(scripts.last?.contains("default settings") == false, "Multi-window layout must never overwrite Terminal default settings")
         expect(manager.applySingleWindowDefaultSize(windowID: 12, within: CGRect(x: 0, y: 30, width: 1200, height: 800), recenter: false), "Single-window default-size script must compile")
         let singleWindowScript = scripts.last ?? ""
@@ -627,6 +629,158 @@ struct MenuContinueRegression {
     }
 
     @MainActor
+    static func terminalResilienceRegressions() {
+        // 1. Transient NSRunningApplication lookup blip during app-switch (SETFRONT) while PID is alive
+        // must preserve badges, alignment baseline, and self-healing without requiring manual re-tile;
+        // genuine process exit followed by relaunch must clear candidate cache and re-tile cleanly.
+        let liveWindows: [TerminalManager.TerminalWindowState] = [
+            .init(id: 21, visible: true, miniaturized: false),
+            .init(id: 22, visible: true, miniaturized: false)
+        ]
+        var boundsByID: [Int: CGRect] = [
+            21: CGRect(x: 0, y: 30, width: 598, height: 790),
+            22: CGRect(x: 600, y: 30, width: 598, height: 790)
+        ]
+        var processState: (pid: pid_t, isHidden: Bool, isActive: Bool)? = (736, false, true)
+        var kernelAlive = true
+        var scriptCalls = 0
+        var layoutWrites = 0
+
+        let processManager = TerminalManager(
+            scriptExecutor: { source in
+                scriptCalls += 1
+                if source.contains("return liveWindowIDs") {
+                    return (makeSnapshotDescriptor(liveWindows), nil)
+                }
+                layoutWrites += 1
+                return (.init(boolean: true), nil)
+            },
+            windowServerDetails: {
+                .init(
+                    candidateIDs: Set(boundsByID.keys),
+                    onScreenIDs: Set(boundsByID.keys),
+                    boundsByID: boundsByID,
+                    frontmostCandidateID: 21
+                )
+            },
+            visibleFrame: { CGRect(x: 0, y: 0, width: 1200, height: 800) },
+            primaryScreenMaxY: { 830 },
+            mouseButtonsPressed: { false },
+            terminalProcessSnapshot: { processState },
+            processAlive: { _ in kernelAlive },
+            layoutSettleGraceInterval: 0
+        )
+
+        processManager.pollTerminalState()
+        processManager.pollTerminalState() // settle baseline
+        expect(layoutWrites == 1 && processManager.phase == .visible, "Initial active Terminal state must tile once")
+        expect(processManager.badgeNumber(for: 21) == 1 && processManager.badgeNumber(for: 22) == 2,
+               "Initial windows must hold permanent badges ① and ②")
+
+        // Simulate LaunchServices SETFRONT transiently returning nil while Terminal PID 736 is still alive.
+        processState = nil
+        kernelAlive = true
+        processManager.pollTerminalState()
+        expect(processManager.phase == .visible && processManager.terminalWindowCount == 2,
+               "Transient LaunchServices miss for a live PID must not mark Terminal as stopped")
+        expect(processManager.badgeNumber(for: 21) == 1 && processManager.badgeNumber(for: 22) == 2,
+               "Transient LaunchServices miss must not wipe window badge assignments")
+
+        // Resume normal process visibility and zoom window 21 full-screen (204x52 symptom): must auto-heal immediately!
+        processState = (736, false, true)
+        boundsByID[21] = CGRect(x: 0, y: 30, width: 1200, height: 800)
+        processManager.pollTerminalState()
+        expect(layoutWrites == 2, "After a transient app-switch blip, zoomed/drifted windows must still self-heal automatically")
+        boundsByID[21] = CGRect(x: 0, y: 30, width: 598, height: 790)
+        processManager.pollTerminalState()
+        expect(processManager.isLayoutAligned, "Healed window must settle back to aligned state")
+
+        // Simulate genuine Terminal termination and relaunch with same candidate IDs.
+        processState = nil
+        kernelAlive = false
+        processManager.pollTerminalState()
+        expect(processManager.phase == .terminalNotRunning && processManager.terminalWindowCount == 0,
+               "True Terminal termination must transition to terminalNotRunning")
+        processState = (999, false, true)
+        kernelAlive = true
+        processManager.pollTerminalState()
+        expect(processManager.phase == .visible && processManager.terminalWindowCount == 2 && layoutWrites == 3,
+               "Relaunched Terminal must re-tile immediately instead of getting stuck on stale candidate IDs")
+
+        // 2. Scheduled follow-up passes must not re-bounce windows via AppleScript when already aligned,
+        // and persistent non-tab windows (alert sheets, Settings, Inspector) must quiesce after bounded retries.
+        let callsBeforeReconcile = scriptCalls
+        processManager.reconcileScheduledTilePass(restoreMinimized: false)
+        expect(scriptCalls == callsBeforeReconcile,
+               "Follow-up scheduled pass must send zero AppleEvents when WindowServer bounds already match expected layout")
+
+        // Add onscreen close-confirmation sheet / Settings window 9999 absent from AppleScript tab windows.
+        boundsByID[9999] = CGRect(x: 360, y: 200, width: 420, height: 220)
+        let writesBeforeSheet = layoutWrites
+        for _ in 0..<3 {
+            processManager.pollTerminalState()
+        }
+        let callsAfterBoundedRetries = scriptCalls
+        for _ in 0..<10 {
+            processManager.pollTerminalState()
+        }
+        expect(layoutWrites == writesBeforeSheet,
+               "Onscreen close-confirmation sheet must never shrink or rewrite existing tiled windows")
+        expect(scriptCalls == callsAfterBoundedRetries,
+               "Persistent non-tab dialog windows must stop triggering AppleScript snapshots after bounded retries")
+
+        // Dismissing sheet 9999 and closing window 22 must immediately resume normal layout updates.
+        boundsByID.removeValue(forKey: 9999)
+        processManager.pollTerminalState()
+        expect(layoutWrites == writesBeforeSheet, "Dismissing a sheet with unchanged terminal windows must not rewrite bounds")
+
+        // 3. Physical cell-limit convergence with shifted origin must not flip-flop isLayoutAligned on later polls.
+        var originShiftedBounds: [Int: CGRect] = [
+            21: CGRect(x: 12, y: 38, width: 620, height: 790),
+            22: CGRect(x: 632, y: 38, width: 568, height: 790)
+        ]
+        var alignmentTransitions = 0
+        let convergenceManager = TerminalManager(
+            scriptExecutor: { source in
+                if source.contains("return liveWindowIDs") {
+                    return (makeSnapshotDescriptor(liveWindows), nil)
+                }
+                return (.init(boolean: true), nil)
+            },
+            windowServerDetails: {
+                .init(
+                    candidateIDs: [21, 22],
+                    onScreenIDs: [21, 22],
+                    boundsByID: originShiftedBounds,
+                    frontmostCandidateID: 21
+                )
+            },
+            visibleFrame: { CGRect(x: 0, y: 0, width: 1200, height: 800) },
+            primaryScreenMaxY: { 830 },
+            mouseButtonsPressed: { false },
+            layoutSettleGraceInterval: 0
+        )
+        let cancellable = convergenceManager.$isLayoutAligned.dropFirst().sink { _ in
+            alignmentTransitions += 1
+        }
+        defer { cancellable.cancel() }
+        convergenceManager.pollTerminalWindows(isHidden: false, isActive: true)
+        for _ in 0..<4 {
+            convergenceManager.pollTerminalWindows(isHidden: false, isActive: false)
+        }
+        expect(convergenceManager.isLayoutAligned, "Origin-shifted physical limit must converge to aligned")
+        let transitionsAfterConvergence = alignmentTransitions
+        for _ in 0..<6 {
+            convergenceManager.pollTerminalWindows(isHidden: false, isActive: false)
+        }
+        expect(alignmentTransitions == transitionsAfterConvergence,
+               "Converged origin-shifted windows must not flip-flop @Published isLayoutAligned on every poll")
+        originShiftedBounds[21] = CGRect(x: 80, y: 90, width: 620, height: 790)
+        convergenceManager.pollTerminalWindows(isHidden: false, isActive: false)
+        expect(alignmentTransitions > transitionsAfterConvergence, "Real subsequent drift must still be detected")
+    }
+
+    @MainActor
     static func snapshotFixtures(_ source: String) {
         let fixture = """
         script firstLiveWindow
@@ -692,6 +846,31 @@ struct MenuContinueRegression {
         error = nil
         let indexRaceResult = NSAppleScript(source: fixture + "\n" + indexRaceSnapshot)!.executeAndReturnError(&error)
         expect(error == nil && indexRaceResult.atIndex(1)?.numberOfItems == 2, "Mid-poll window closures throwing -1719 (errAEIllegalIndex) must be skipped instead of failing automation")
+
+        // Non-tab auxiliary windows (close-confirmation alert sheets, Settings, Inspector) throw -10000
+        // (NSUnknownKeyException) when queried for `tabs` after `id` succeeds; they must be skipped cleanly
+        // without aborting healthy sibling windows.
+        let sheetWindowSnapshot = snapshot.replacingOccurrences(
+            of: "if (count of fixtureTabs of currentWindow) > 0 then",
+            with: "if currentID is 12 then error \"NSUnknownKeyException: tabs\" number -10000\nif (count of fixtureTabs of currentWindow) > 0 then"
+        )
+        error = nil
+        let sheetResult = NSAppleScript(source: fixture + "\n" + sheetWindowSnapshot)!.executeAndReturnError(&error)
+        expect(
+            error == nil
+                && sheetResult.atIndex(1)?.numberOfItems == 1
+                && sheetResult.atIndex(1)?.atIndex(1)?.atIndex(1)?.int32Value == 14,
+            "Alert sheets and utility windows without a tabs property must be skipped while preserving live windows"
+        )
+
+        let deniedTabSnapshot = snapshot.replacingOccurrences(
+            of: "if (count of fixtureTabs of currentWindow) > 0 then",
+            with: "error \"Not authorized\" number -1743\nif (count of fixtureTabs of currentWindow) > 0 then"
+        )
+        error = nil
+        _ = NSAppleScript(source: fixture + "\n" + deniedTabSnapshot)!.executeAndReturnError(&error)
+        expect((error?[NSAppleScript.errorNumber] as? NSNumber)?.intValue == -1743,
+               "Automation permission denial (-1743) during tab inspection must still propagate")
 
         for number in [-1743, -10000] {
             let failingSnapshot = snapshot.replacingOccurrences(of: "set currentID to fixtureID of currentWindow", with: "error \"Unexpected window read failure\" number \(number)")

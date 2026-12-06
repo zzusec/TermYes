@@ -80,6 +80,24 @@ struct WindowBadgeTracker: Equatable {
         }
     }
 
+    static func panelsToOrderOut<Key: Hashable>(
+        panelVisibilityByID: [Key: Bool],
+        visibleWindowIDs: Set<Key>
+    ) -> Set<Key> {
+        var result = Set<Key>()
+        for (id, isVisible) in panelVisibilityByID where isVisible && !visibleWindowIDs.contains(id) {
+            result.insert(id)
+        }
+        return result
+    }
+
+    static func framesNearlyEqual(_ lhs: CGRect, _ rhs: CGRect, tolerance: CGFloat = 0.5) -> Bool {
+        abs(lhs.minX - rhs.minX) <= tolerance
+            && abs(lhs.minY - rhs.minY) <= tolerance
+            && abs(lhs.width - rhs.width) <= tolerance
+            && abs(lhs.height - rhs.height) <= tolerance
+    }
+
     /// Assigns stable positive numbers (1, 2, 3...) to live user windows and never mutates
     /// an existing live window's number when window positions rotate or neighbors close.
     mutating func synchronize(liveWindowIDs: [Int], excludedWindowIDs: Set<Int> = []) {
@@ -291,8 +309,12 @@ final class WindowBadgeController {
         }
 
         let visibleSet = Set(placements.map(\.windowID))
-        for (id, panel) in panels where !visibleSet.contains(id) {
-            panel.orderOut(nil)
+        let visibilityByID = panels.mapValues(\.isVisible)
+        for id in WindowBadgeTracker.panelsToOrderOut(
+            panelVisibilityByID: visibilityByID,
+            visibleWindowIDs: visibleSet
+        ) {
+            panels[id]?.orderOut(nil)
         }
 
         for placement in placements {
@@ -303,7 +325,7 @@ final class WindowBadgeController {
             if let existing = panels[placement.windowID] {
                 existing.badgeView.number = placement.number
                 existing.badgeView.isActive = placement.isActive
-                if existing.frame != cocoaRect {
+                if !WindowBadgeTracker.framesNearlyEqual(existing.frame, cocoaRect) {
                     existing.setFrame(cocoaRect, display: true)
                     existing.badgeView.frame = NSRect(origin: .zero, size: cocoaRect.size)
                 }
