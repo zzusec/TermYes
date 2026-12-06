@@ -1,7 +1,18 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>RELEASE_NOTES - TermYes</title><style>
 body{max-width:960px;margin:40px auto;padding:0 24px;color:#202124;background:#fff;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:#075ab5}img{max-width:100%}pre{padding:16px;background:#f2f4f6;overflow:auto}code{font-size:.9em}table{border-collapse:collapse;width:100%;margin:20px 0}th,td{padding:8px 12px;border:1px solid #cdd2d8;text-align:left}h1,h2,h3{line-height:1.3}blockquote{margin-left:0;padding-left:20px;border-left:3px solid #adb5bd}@media print{body{max-width:none;margin:0;padding:0;font-size:11pt}pre{white-space:pre-wrap}a{color:inherit}h1,h2,h3{break-after:avoid}tr,img,pre{break-inside:avoid}}
-</style></head><body><h1>TermYes v1.6.45</h1>
+</style></head><body><h1>TermYes v1.6.46</h1>
+<h2>简体中文</h2>
+<ul>
+<li>修复将单个终端切入 macOS 原生全屏（或 Split View 分屏全屏）时触发 <code>SIGWINCH</code> 尺寸拉扯导致 <code>agy</code> 等行内 TUI 垂直错位重影的问题：实时识别处于原生全屏空间的终端窗口（兼容刘海屏安全区、外接显示器、全屏顶部菜单栏滑出与双窗口 Split View），跳过单窗口默认尺寸回写与网格重排并隐藏无标题栏时的悬浮角标（保留永久编号），同时在桌面与全屏空间切换动画窗口内暂缓被动缩窗且在 AppleScript 层增加全屏边界二次保护；退出全屏返回桌面后自动恢复完整网格排布与原有角标。</li>
+<li>新增刘海屏/外接屏/Split View 全屏几何判定、全屏过渡动画防抖、全屏菜单栏滑出保持及退出全屏恢复网格回归测试与 AppleScript 全屏防误写回归测试。</li>
+</ul>
+<h2>English</h2>
+<ul>
+<li>Fix <code>SIGWINCH</code> resize thrashing and vertical double-rendered lines in inline TUIs such as <code>agy</code> when entering macOS native Full Screen (or Split View Full Screen): detect native fullscreen Terminal windows across notched MacBooks, external displays, slide-down fullscreen menu bars, and Split View panes, skipping single-window <code>default settings</code> shrinkage, grid re-tiling, and titlebar badge overlays while preserving permanent badge identities, deferring passive single-window shrinkage across Space-transition animations, guarding fullscreen bounds inside AppleScript as defense-in-depth, and automatically restoring the tiled grid when exiting Full Screen.</li>
+<li>Add automated regressions covering fullscreen display geometry classification, mid-animation Space-transition suppression, fullscreen menu-bar hover retention, post-fullscreen grid restoration, and AppleScript fullscreen bounds protection.</li>
+</ul>
+<h1>TermYes v1.6.45</h1>
 <h2>简体中文</h2>
 <ul>
 <li>修复命令守卫拦截提示向 <code>/dev/tty</code> 裸写导致 <code>agy</code> 等全屏/内联 TUI 花屏错位的问题：结构化 Hook 适配器统一通过宿主协议返回拒绝原因，不再直接写 <code>/dev/tty</code>；直接调用 <code>notify_user</code> 时通过 <code>termios.tcgetattr</code> 校验终端处于规范行缓冲且启用 <code>OPOST</code>/<code>ONLCR</code> 后才输出净化控制字符的提示，避免在 Raw / 非规范模式下产生无回车阶梯叠印与差异渲染器行号失步，同时保留提示音与可选通知中心横幅。</li>

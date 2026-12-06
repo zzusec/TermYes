@@ -35,22 +35,41 @@ final class TerminalManager: NSObject, ObservableObject {
         let miniaturized: Bool
     }
 
+    struct DisplayGeometry: Equatable {
+        let fullFrame: CGRect
+        let visibleFrame: CGRect
+        let safeTopInset: CGFloat
+
+        init(fullFrame: CGRect, visibleFrame: CGRect, safeTopInset: CGFloat = 0) {
+            self.fullFrame = fullFrame
+            self.visibleFrame = visibleFrame
+            self.safeTopInset = max(0, safeTopInset)
+        }
+    }
+
     struct WindowServerSnapshot: Equatable {
         let candidateIDs: Set<Int>
         let onScreenIDs: Set<Int>
+        let fullScreenIDs: Set<Int>
         let boundsByID: [Int: CGRect]
         let obscuringBoundsByID: [Int: [CGRect]]
         let frontmostCandidateID: Int?
 
+        var nonFullScreenCandidateIDs: Set<Int> {
+            candidateIDs.subtracting(fullScreenIDs)
+        }
+
         init(
             candidateIDs: Set<Int>,
             onScreenIDs: Set<Int>? = nil,
+            fullScreenIDs: Set<Int> = [],
             boundsByID: [Int: CGRect] = [:],
             obscuringBoundsByID: [Int: [CGRect]] = [:],
             frontmostCandidateID: Int? = nil
         ) {
             self.candidateIDs = candidateIDs
             self.onScreenIDs = onScreenIDs ?? candidateIDs
+            self.fullScreenIDs = fullScreenIDs
             self.boundsByID = boundsByID
             self.obscuringBoundsByID = obscuringBoundsByID
             self.frontmostCandidateID = frontmostCandidateID
@@ -71,6 +90,11 @@ final class TerminalManager: NSObject, ObservableObject {
     private var continueWindowIDs: [ContinueAgent: Int] = [:]
     private var lastTiledWindowIDs: [Int] = []
     private var lastWindowServerCandidateIDs: Set<Int>?
+    private var lastWindowServerFullScreenIDs: Set<Int> = []
+    private var trackedFullScreenWindowIDs: Set<Int> = []
+    private var deferredSpaceCandidateIDs: Set<Int>?
+    private var lastSpaceChangeTime: Date = .distantPast
+    private var spaceTransitionWakeupGeneration: UInt64 = 0
     private var lastTiledScreenFrame: CGRect?
     private var expectedPackedBounds: [Int: CGRect] = [:]
     private var settledTiledBounds: [Int: CGRect] = [:]
@@ -92,25 +116,31 @@ final class TerminalManager: NSObject, ObservableObject {
 
     private let badgeController: WindowBadgeController
     private let layoutSettleGraceInterval: TimeInterval
+    private let spaceTransitionGraceInterval: TimeInterval
     private let scriptExecutor: ((String) -> (NSAppleEventDescriptor, NSDictionary?))?
     private let windowServerSnapshot: (() -> Set<Int>?)?
     private let windowServerDetails: (() -> WindowServerSnapshot?)?
     private let visibleFrame: (() -> CGRect?)?
+    private let fullDisplayFrame: (() -> CGRect?)?
     private let primaryScreenMaxY: (() -> CGFloat?)?
     private let mouseButtonsPressed: (() -> Bool)?
     private let terminalProcessSnapshot: (() -> (pid: pid_t, isHidden: Bool, isActive: Bool)?)?
     private let processAlive: ((pid_t) -> Bool)?
+    private let nowProvider: (() -> Date)?
 
     init(
         scriptExecutor: ((String) -> (NSAppleEventDescriptor, NSDictionary?))? = nil,
         windowServerSnapshot: (() -> Set<Int>?)? = nil,
         windowServerDetails: (() -> WindowServerSnapshot?)? = nil,
         visibleFrame: (() -> CGRect?)? = nil,
+        fullDisplayFrame: (() -> CGRect?)? = nil,
         primaryScreenMaxY: (() -> CGFloat?)? = nil,
         mouseButtonsPressed: (() -> Bool)? = nil,
         terminalProcessSnapshot: (() -> (pid: pid_t, isHidden: Bool, isActive: Bool)?)? = nil,
         processAlive: ((pid_t) -> Bool)? = nil,
+        nowProvider: (() -> Date)? = nil,
         layoutSettleGraceInterval: TimeInterval? = nil,
+        spaceTransitionGraceInterval: TimeInterval? = nil,
         rendersBadges: Bool? = nil
     ) {
         let isInjectedTestInstance = scriptExecutor != nil
@@ -122,11 +152,14 @@ final class TerminalManager: NSObject, ObservableObject {
         self.windowServerSnapshot = windowServerSnapshot
         self.windowServerDetails = windowServerDetails
         self.visibleFrame = visibleFrame
+        self.fullDisplayFrame = fullDisplayFrame
         self.primaryScreenMaxY = primaryScreenMaxY
         self.mouseButtonsPressed = mouseButtonsPressed
         self.terminalProcessSnapshot = terminalProcessSnapshot
         self.processAlive = processAlive
+        self.nowProvider = nowProvider
         self.layoutSettleGraceInterval = layoutSettleGraceInterval ?? (isInjectedTestInstance ? 0 : 0.24)
+        self.spaceTransitionGraceInterval = spaceTransitionGraceInterval ?? (isInjectedTestInstance ? 0 : 0.70)
         self.badgeController = WindowBadgeController(rendersPanels: rendersBadges ?? !isInjectedTestInstance)
         super.init()
     }
@@ -183,6 +216,8 @@ final class TerminalManager: NSObject, ObservableObject {
     func showDashboard() {
         dashboardRequested = true
         lastWindowServerCandidateIDs = nil
+        lastWindowServerFullScreenIDs = []
+        deferredSpaceCandidateIDs = nil
         resetAlignmentBaseline()
         targetScreen = screenUnderPointer() ?? NSScreen.main
 
@@ -217,6 +252,7 @@ final class TerminalManager: NSObject, ObservableObject {
         let targetIDs = targetWindowIDs(
             from: liveWindows,
             onScreenIDs: snapshot.onScreenIDs,
+            fullScreenIDs: snapshot.fullScreenIDs,
             restoreMinimized: false
         )
         let currentOrder = stableWindowOrder(targetIDs: targetIDs, allLiveIDs: allLiveIDs)
@@ -379,7 +415,7 @@ final class TerminalManager: NSObject, ObservableObject {
             NSWorkspace.didActivateApplicationNotification,
             NSWorkspace.didDeactivateApplicationNotification
         ]
-        workspaceObservers = appSwitchNames.map { name in
+        var wsTokens = appSwitchNames.map { name in
             wsCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
                 Task { @MainActor in
                     let manager = TerminalManager.shared
@@ -394,6 +430,50 @@ final class TerminalManager: NSObject, ObservableObject {
                     }
                 }
             }
+        }
+        wsTokens.append(
+            wsCenter.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                Task { @MainActor in
+                    TerminalManager.shared.noteActiveSpaceChanged()
+                }
+            }
+        )
+        workspaceObservers = wsTokens
+    }
+
+    func noteActiveSpaceChanged() {
+        lastSpaceChangeTime = currentTime()
+        deferredSpaceCandidateIDs = nil
+        targetScreen = screenUnderPointer() ?? NSScreen.main
+        if dashboardRequested, let snapshot = readWindowServerSnapshot(),
+           !snapshot.onScreenIDs.isSuperset(of: lastTiledWindowIDs) {
+            badgeController.clearVisibleBadges()
+        }
+        scheduleSpaceTransitionWakeup()
+    }
+
+    private func currentTime() -> Date {
+        nowProvider?() ?? Date()
+    }
+
+    private func isWithinSpaceTransitionGrace() -> Bool {
+        guard spaceTransitionGraceInterval > 0 else { return false }
+        return currentTime().timeIntervalSince(lastSpaceChangeTime) < spaceTransitionGraceInterval
+    }
+
+    private func scheduleSpaceTransitionWakeup() {
+        guard pollTimer != nil, spaceTransitionGraceInterval > 0 else { return }
+        spaceTransitionWakeupGeneration &+= 1
+        let generation = spaceTransitionWakeupGeneration
+        let remaining = max(0.05, spaceTransitionGraceInterval - currentTime().timeIntervalSince(lastSpaceChangeTime) + 0.03)
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak self] in
+            guard let self, self.dashboardRequested, self.pollTimer != nil,
+                  self.spaceTransitionWakeupGeneration == generation else { return }
+            self.pollTerminalState()
         }
     }
 
@@ -428,6 +508,8 @@ final class TerminalManager: NSObject, ObservableObject {
     private func resumePolling() {
         guard pollTimer == nil else { return }
         lastWindowServerCandidateIDs = nil
+        lastWindowServerFullScreenIDs = []
+        deferredSpaceCandidateIDs = nil
         lastIncompleteSnapshotSignature = nil
         consecutiveIncompleteSnapshotCount = 0
         startPolling()
@@ -466,6 +548,9 @@ final class TerminalManager: NSObject, ObservableObject {
         updateWindowCount(0)
         lastTiledWindowIDs = []
         lastWindowServerCandidateIDs = nil
+        lastWindowServerFullScreenIDs = []
+        trackedFullScreenWindowIDs = []
+        deferredSpaceCandidateIDs = nil
         lastTiledScreenFrame = nil
         lastIncompleteSnapshotSignature = nil
         consecutiveIncompleteSnapshotCount = 0
@@ -503,6 +588,8 @@ final class TerminalManager: NSObject, ObservableObject {
         if isActive && !dashboardRequested {
             dashboardRequested = true
             lastWindowServerCandidateIDs = nil
+            lastWindowServerFullScreenIDs = []
+            deferredSpaceCandidateIDs = nil
             resetAlignmentBaseline()
             targetScreen = activeScreen()
             updatePhase(.visible)
@@ -515,13 +602,24 @@ final class TerminalManager: NSObject, ObservableObject {
 
         guard let snapshot = readWindowServerSnapshot() else { return }
 
+        if isWithinSpaceTransitionGrace() {
+            if !snapshot.onScreenIDs.isSuperset(of: lastTiledWindowIDs) {
+                badgeController.clearVisibleBadges()
+            }
+            scheduleSpaceTransitionWakeup()
+            return
+        }
+
+        let nonFullScreenCandidates = snapshot.nonFullScreenCandidateIDs
         let needsInitialLayout = lastTiledWindowIDs.isEmpty
-            && !snapshot.candidateIDs.isEmpty
+            && !nonFullScreenCandidates.isEmpty
             && consecutiveIncompleteSnapshotCount < 3
-        if snapshot.candidateIDs != lastWindowServerCandidateIDs || needsInitialLayout {
+        let candidatesChanged = snapshot.candidateIDs != lastWindowServerCandidateIDs
+            || snapshot.fullScreenIDs != lastWindowServerFullScreenIDs
+        if candidatesChanged || needsInitialLayout {
             needsEnvironmentRetile = false
             guard tileTerminalWindows(force: false, restoreMinimized: false) else {
-                if pollTimer != nil, consecutiveIncompleteSnapshotCount <= 1 {
+                if pollTimer != nil, consecutiveIncompleteSnapshotCount == 1 {
                     let generation = tilePassGeneration
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                         guard let self, self.dashboardRequested, self.pollTimer != nil,
@@ -643,7 +741,7 @@ final class TerminalManager: NSObject, ObservableObject {
                 updateAlignmentState(true)
                 return
             }
-            if Date().timeIntervalSince(lastLayoutWriteTime) < layoutSettleGraceInterval {
+            if currentTime().timeIntervalSince(lastLayoutWriteTime) < layoutSettleGraceInterval {
                 return
             }
         } else {
@@ -727,6 +825,20 @@ final class TerminalManager: NSObject, ObservableObject {
         return activeScreen()?.visibleFrame
     }
 
+    private func currentTargetFullDisplayFrame() -> CGRect? {
+        if let fullDisplayFrame {
+            return fullDisplayFrame()
+        }
+        return activeScreen()?.frame
+    }
+
+    private func currentTargetSafeTopInset() -> CGFloat {
+        if fullDisplayFrame != nil || visibleFrame != nil {
+            return 0
+        }
+        return max(0, activeScreen()?.safeAreaInsets.top ?? 0)
+    }
+
     private func launchTerminal() {
         let candidateURLs = [
             URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"),
@@ -788,8 +900,18 @@ final class TerminalManager: NSObject, ObservableObject {
     }
 
     func reconcileScheduledTilePass(restoreMinimized: Bool) {
-        guard dashboardRequested, let snapshot = readWindowServerSnapshot() else { return }
-        if snapshot.candidateIDs != lastWindowServerCandidateIDs || lastTiledWindowIDs.isEmpty {
+        guard dashboardRequested, !isWithinSpaceTransitionGrace(),
+              let snapshot = readWindowServerSnapshot() else { return }
+        if snapshot.candidateIDs == lastWindowServerCandidateIDs,
+           snapshot.fullScreenIDs == lastWindowServerFullScreenIDs,
+           snapshot.nonFullScreenCandidateIDs.isEmpty,
+           !restoreMinimized {
+            badgeController.clearVisibleBadges()
+            return
+        }
+        if snapshot.candidateIDs != lastWindowServerCandidateIDs
+            || snapshot.fullScreenIDs != lastWindowServerFullScreenIDs
+            || (lastTiledWindowIDs.isEmpty && !snapshot.nonFullScreenCandidateIDs.isEmpty) {
             _ = tileTerminalWindows(force: true, restoreMinimized: restoreMinimized)
             return
         }
@@ -848,8 +970,10 @@ final class TerminalManager: NSObject, ObservableObject {
             }
             if consecutiveIncompleteSnapshotCount >= 3 {
                 lastWindowServerCandidateIDs = snapshot.candidateIDs
+                lastWindowServerFullScreenIDs = snapshot.fullScreenIDs
             } else {
                 lastWindowServerCandidateIDs = nil
+                lastWindowServerFullScreenIDs = []
             }
             return false
         }
@@ -858,6 +982,7 @@ final class TerminalManager: NSObject, ObservableObject {
         let targetIDs = targetWindowIDs(
             from: liveWindows,
             onScreenIDs: snapshot.onScreenIDs,
+            fullScreenIDs: snapshot.fullScreenIDs,
             restoreMinimized: restoreMinimized
         )
         let windowIDs = stableWindowOrder(targetIDs: targetIDs, allLiveIDs: allLiveIDs)
@@ -866,16 +991,46 @@ final class TerminalManager: NSObject, ObservableObject {
             excludedWindowIDs: Set(continueWindowIDs.values)
         )
         let count = windowIDs.count
+
+        // Entering macOS native Full Screen moves one window onto its own Space before its animated
+        // bounds reach display edges, leaving unminimized siblings alive on the original Space.
+        // Defer passive single-window shrinkage once across the Space transition so fullscreen
+        // animation can settle without sending a transient 120x30 SIGWINCH resize storm.
+        if !force,
+           spaceTransitionGraceInterval > 0,
+           lastTiledWindowIDs.count >= 2,
+           count == 1,
+           snapshot.fullScreenIDs.isEmpty,
+           deferredSpaceCandidateIDs != snapshot.candidateIDs {
+            let liveStateByID = Dictionary(uniqueKeysWithValues: liveWindows.map { ($0.id, $0) })
+            let hasUnminimizedOffSpaceSibling = lastTiledWindowIDs.contains { siblingID in
+                guard siblingID != windowIDs[0],
+                      !snapshot.onScreenIDs.contains(siblingID),
+                      let state = liveStateByID[siblingID] else { return false }
+                return state.visible && !state.miniaturized
+            }
+            if hasUnminimizedOffSpaceSibling {
+                deferredSpaceCandidateIDs = snapshot.candidateIDs
+                lastSpaceChangeTime = currentTime()
+                badgeController.clearVisibleBadges()
+                scheduleSpaceTransitionWakeup()
+                return false
+            }
+        }
+        deferredSpaceCandidateIDs = nil
+
         updateWindowCount(count)
 
         if !force && windowIDs == lastTiledWindowIDs {
             lastWindowServerCandidateIDs = snapshot.candidateIDs
+            lastWindowServerFullScreenIDs = snapshot.fullScreenIDs
             refreshVisibleBadges(with: snapshot)
             return false
         }
         guard count > 0 else {
             lastTiledWindowIDs = []
             lastWindowServerCandidateIDs = snapshot.candidateIDs
+            lastWindowServerFullScreenIDs = snapshot.fullScreenIDs
             lastTiledScreenFrame = nil
             resetAlignmentBaseline()
             badgeController.clearVisibleBadges()
@@ -889,20 +1044,26 @@ final class TerminalManager: NSObject, ObservableObject {
 
         if count == 1 {
             let accessibilityScreen = accessibilityFrame(from: screenFrame)
+            let fullDisplayAccessibility = currentTargetFullDisplayFrame().map(accessibilityFrame(from:))
+            let safeTopInset = currentTargetSafeTopInset()
             let recenter = lastTiledWindowIDs.count > 1
             guard applySingleWindowDefaultSize(
                 windowID: windowIDs[0],
                 within: accessibilityScreen,
+                fullDisplayBounds: fullDisplayAccessibility,
+                safeTopInset: safeTopInset,
                 recenter: recenter
             ) else {
                 lastTiledWindowIDs = []
                 lastWindowServerCandidateIDs = nil
+                lastWindowServerFullScreenIDs = []
                 return false
             }
             lastTiledWindowIDs = windowIDs
             lastWindowServerCandidateIDs = snapshot.candidateIDs
+            lastWindowServerFullScreenIDs = snapshot.fullScreenIDs
             lastTiledScreenFrame = screenFrame
-            lastLayoutWriteTime = Date()
+            lastLayoutWriteTime = currentTime()
             resetAlignmentBaseline()
             schedulePostLayoutBadgeSync(fallbackSnapshot: snapshot)
             updatePhase(.visible)
@@ -917,12 +1078,14 @@ final class TerminalManager: NSObject, ObservableObject {
         guard applyWindowLayout(windowIDs: windowIDs, frames: frames, within: accessibilityScreen) else {
             lastTiledWindowIDs = []
             lastWindowServerCandidateIDs = nil
+            lastWindowServerFullScreenIDs = []
             return false
         }
         lastTiledWindowIDs = windowIDs
         lastWindowServerCandidateIDs = snapshot.candidateIDs
+        lastWindowServerFullScreenIDs = snapshot.fullScreenIDs
         lastTiledScreenFrame = screenFrame
-        lastLayoutWriteTime = Date()
+        lastLayoutWriteTime = currentTime()
         settledTiledBounds = [:]
         updateAlignmentState(true)
         let badgeFallbackFrames = windowIDs.enumerated().map { index, id in
@@ -962,17 +1125,33 @@ final class TerminalManager: NSObject, ObservableObject {
         }
     }
 
-    func applySingleWindowDefaultSize(windowID: Int, within screenBounds: CGRect, recenter: Bool = false) -> Bool {
+    func applySingleWindowDefaultSize(
+        windowID: Int,
+        within screenBounds: CGRect,
+        fullDisplayBounds: CGRect? = nil,
+        safeTopInset: CGFloat = 0,
+        recenter: Bool = false
+    ) -> Bool {
         guard screenBounds.width > 0, screenBounds.height > 0 else { return false }
         let screenLeft = Int(screenBounds.minX.rounded())
         let screenTop = Int(screenBounds.minY.rounded())
         let screenRight = Int(screenBounds.maxX.rounded())
         let screenBottom = Int(screenBounds.maxY.rounded())
         let forceRecenter = recenter ? "true" : "false"
+        let hasFullDisplay = (fullDisplayBounds?.width ?? 0) > 0 && (fullDisplayBounds?.height ?? 0) > 0
+        let hasFullDisplayLiteral = hasFullDisplay ? "true" : "false"
+        let fullLeft = Int((fullDisplayBounds?.minX ?? 0).rounded())
+        let fullTop = Int((fullDisplayBounds?.minY ?? 0).rounded())
+        let fullRight = Int((fullDisplayBounds?.maxX ?? 0).rounded())
+        let fullBottom = Int((fullDisplayBounds?.maxY ?? 0).rounded())
+        let maxFullScreenTopOffset = Int((max(0, safeTopInset) + ( safeTopInset > 0 ? 6 : 2 )).rounded())
 
         let source = """
         set targetWindowIDs to {\(windowID)}
         set screenBounds to {\(screenLeft), \(screenTop), \(screenRight), \(screenBottom)}
+        set hasFullDisplayBounds to \(hasFullDisplayLiteral)
+        set fullDisplayBounds to {\(fullLeft), \(fullTop), \(fullRight), \(fullBottom)}
+        set maxFullScreenTopOffset to \(maxFullScreenTopOffset)
         set forceRecenter to \(forceRecenter)
         tell application id "com.apple.Terminal"
             set defaultCols to number of columns of default settings
@@ -981,65 +1160,82 @@ final class TerminalManager: NSObject, ObservableObject {
                 set currentID to item i of targetWindowIDs
                 set currentWindow to first window whose id is currentID
                 if (count of tabs of currentWindow) > 0 then
-                    if miniaturized of currentWindow then
-                        set miniaturized of currentWindow to false
+                    set initialBounds to bounds of currentWindow
+                    set isFullScreenWindow to false
+                    if hasFullDisplayBounds then
+                        set initLeft to item 1 of initialBounds
+                        set initTop to item 2 of initialBounds
+                        set initRight to item 3 of initialBounds
+                        set initBottom to item 4 of initialBounds
+                        set fullLeft to item 1 of fullDisplayBounds
+                        set fullTop to item 2 of fullDisplayBounds
+                        set fullRight to item 3 of fullDisplayBounds
+                        set fullBottom to item 4 of fullDisplayBounds
+                        if initLeft ≤ fullLeft + 2 and initRight ≥ fullRight - 2 and initBottom ≥ fullBottom - 2 and initTop ≤ fullTop + maxFullScreenTopOffset then
+                            set isFullScreenWindow to true
+                        end if
                     end if
-                    if not (visible of currentWindow) then
-                        set visible of currentWindow to true
-                    end if
-                    set sizeChanged to false
-                    if defaultCols > 0 and number of columns of selected tab of currentWindow is not defaultCols then
-                        set number of columns of selected tab of currentWindow to defaultCols
-                        set sizeChanged to true
-                    end if
-                    if defaultRows > 0 and number of rows of selected tab of currentWindow is not defaultRows then
-                        set number of rows of selected tab of currentWindow to defaultRows
-                        set sizeChanged to true
-                    end if
-                    set currentBounds to bounds of currentWindow
-                    set curLeft to item 1 of currentBounds
-                    set curTop to item 2 of currentBounds
-                    set curRight to item 3 of currentBounds
-                    set curBottom to item 4 of currentBounds
-                    set winWidth to curRight - curLeft
-                    set winHeight to curBottom - curTop
-                    set screenLeft to item 1 of screenBounds
-                    set screenTop to item 2 of screenBounds
-                    set screenRight to item 3 of screenBounds
-                    set screenBottom to item 4 of screenBounds
-                    set screenWidth to screenRight - screenLeft
-                    set screenHeight to screenBottom - screenTop
-                    if winWidth > screenWidth then set winWidth to screenWidth
-                    if winHeight > screenHeight then set winHeight to screenHeight
-                    set centerX to curLeft + (winWidth div 2)
-                    set centerY to curTop + (winHeight div 2)
-                    set offTargetScreen to (centerX < screenLeft or centerX > screenRight or centerY < screenTop or centerY > screenBottom)
-                    if forceRecenter or sizeChanged or offTargetScreen then
-                        set newLeft to screenLeft + ((screenWidth - winWidth) div 2)
-                        set newTop to screenTop + ((screenHeight - winHeight) div 2)
-                        if newLeft < screenLeft then set newLeft to screenLeft
-                        if newTop < screenTop then set newTop to screenTop
-                        set bounds of currentWindow to {newLeft, newTop, newLeft + winWidth, newTop + winHeight}
-                        set postResize to false
+                    if not isFullScreenWindow then
+                        if miniaturized of currentWindow then
+                            set miniaturized of currentWindow to false
+                        end if
+                        if not (visible of currentWindow) then
+                            set visible of currentWindow to true
+                        end if
+                        set sizeChanged to false
                         if defaultCols > 0 and number of columns of selected tab of currentWindow is not defaultCols then
                             set number of columns of selected tab of currentWindow to defaultCols
-                            set postResize to true
+                            set sizeChanged to true
                         end if
                         if defaultRows > 0 and number of rows of selected tab of currentWindow is not defaultRows then
                             set number of rows of selected tab of currentWindow to defaultRows
-                            set postResize to true
+                            set sizeChanged to true
                         end if
-                        if postResize then
-                            set currentBounds to bounds of currentWindow
-                            set winWidth to (item 3 of currentBounds) - (item 1 of currentBounds)
-                            set winHeight to (item 4 of currentBounds) - (item 2 of currentBounds)
-                            if winWidth > screenWidth then set winWidth to screenWidth
-                            if winHeight > screenHeight then set winHeight to screenHeight
+                        set currentBounds to bounds of currentWindow
+                        set curLeft to item 1 of currentBounds
+                        set curTop to item 2 of currentBounds
+                        set curRight to item 3 of currentBounds
+                        set curBottom to item 4 of currentBounds
+                        set winWidth to curRight - curLeft
+                        set winHeight to curBottom - curTop
+                        set screenLeft to item 1 of screenBounds
+                        set screenTop to item 2 of screenBounds
+                        set screenRight to item 3 of screenBounds
+                        set screenBottom to item 4 of screenBounds
+                        set screenWidth to screenRight - screenLeft
+                        set screenHeight to screenBottom - screenTop
+                        if winWidth > screenWidth then set winWidth to screenWidth
+                        if winHeight > screenHeight then set winHeight to screenHeight
+                        set centerX to curLeft + (winWidth div 2)
+                        set centerY to curTop + (winHeight div 2)
+                        set offTargetScreen to (centerX < screenLeft or centerX > screenRight or centerY < screenTop or centerY > screenBottom)
+                        if forceRecenter or sizeChanged or offTargetScreen then
                             set newLeft to screenLeft + ((screenWidth - winWidth) div 2)
                             set newTop to screenTop + ((screenHeight - winHeight) div 2)
                             if newLeft < screenLeft then set newLeft to screenLeft
                             if newTop < screenTop then set newTop to screenTop
                             set bounds of currentWindow to {newLeft, newTop, newLeft + winWidth, newTop + winHeight}
+                            set postResize to false
+                            if defaultCols > 0 and number of columns of selected tab of currentWindow is not defaultCols then
+                                set number of columns of selected tab of currentWindow to defaultCols
+                                set postResize to true
+                            end if
+                            if defaultRows > 0 and number of rows of selected tab of currentWindow is not defaultRows then
+                                set number of rows of selected tab of currentWindow to defaultRows
+                                set postResize to true
+                            end if
+                            if postResize then
+                                set currentBounds to bounds of currentWindow
+                                set winWidth to (item 3 of currentBounds) - (item 1 of currentBounds)
+                                set winHeight to (item 4 of currentBounds) - (item 2 of currentBounds)
+                                if winWidth > screenWidth then set winWidth to screenWidth
+                                if winHeight > screenHeight then set winHeight to screenHeight
+                                set newLeft to screenLeft + ((screenWidth - winWidth) div 2)
+                                set newTop to screenTop + ((screenHeight - winHeight) div 2)
+                                if newLeft < screenLeft then set newLeft to screenLeft
+                                if newTop < screenTop then set newTop to screenTop
+                                set bounds of currentWindow to {newLeft, newTop, newLeft + winWidth, newTop + winHeight}
+                            end if
                         end if
                     end if
                 else if visible of currentWindow then
@@ -1237,13 +1433,139 @@ final class TerminalManager: NSObject, ObservableObject {
                 higherNormalWindowRects.append(rect)
             }
         }
+
+        let displays: [DisplayGeometry] = NSScreen.screens.map { screen in
+            DisplayGeometry(
+                fullFrame: accessibilityFrame(from: screen.frame),
+                visibleFrame: accessibilityFrame(from: screen.visibleFrame),
+                safeTopInset: screen.safeAreaInsets.top
+            )
+        }
+        let fullScreenIDs = Self.detectFullScreenWindowIDs(
+            candidateIDs: candidateIDs,
+            boundsByID: boundsByID,
+            displays: displays,
+            previouslyFullScreenIDs: trackedFullScreenWindowIDs
+        )
+        trackedFullScreenWindowIDs.subtract(onScreenIDs)
+        trackedFullScreenWindowIDs.formUnion(fullScreenIDs)
+
         return WindowServerSnapshot(
             candidateIDs: candidateIDs,
             onScreenIDs: onScreenIDs,
+            fullScreenIDs: fullScreenIDs,
             boundsByID: boundsByID,
             obscuringBoundsByID: obscuringBoundsByID,
             frontmostCandidateID: frontmostCandidateID
         )
+    }
+
+    static func detectFullScreenWindowIDs(
+        candidateIDs: Set<Int>,
+        boundsByID: [Int: CGRect],
+        displays: [DisplayGeometry],
+        previouslyFullScreenIDs: Set<Int> = []
+    ) -> Set<Int> {
+        guard !candidateIDs.isEmpty, !displays.isEmpty else { return [] }
+
+        var windowsByDisplay: [Int: [(id: Int, rect: CGRect)]] = [:]
+        for id in candidateIDs {
+            guard let rect = boundsByID[id] else { continue }
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            if let index = displays.firstIndex(where: { $0.fullFrame.contains(center) }) {
+                windowsByDisplay[index, default: []].append((id, rect))
+            } else if let best = displays.enumerated().max(by: { lhs, rhs in
+                let li = lhs.element.fullFrame.intersection(rect)
+                let ri = rhs.element.fullFrame.intersection(rect)
+                let lArea = li.isNull ? 0 : li.width * li.height
+                let rArea = ri.isNull ? 0 : ri.width * ri.height
+                return lArea < rArea
+            }) {
+                let intersection = best.element.fullFrame.intersection(rect)
+                if !intersection.isNull, intersection.width > 0, intersection.height > 0 {
+                    windowsByDisplay[best.offset, default: []].append((id, rect))
+                }
+            }
+        }
+
+        var fullScreenIDs = Set<Int>()
+        for (displayIndex, group) in windowsByDisplay {
+            guard !group.isEmpty else { continue }
+            let display = displays[displayIndex]
+
+            // Overlapping candidate windows on the same display live on a normal Desktop Space
+            // (for example, one tiled window manually zoomed over its sibling), never a Full Screen Space.
+            var hasOverlap = false
+            if group.count >= 2 {
+                outer: for i in 0..<group.count {
+                    for j in (i + 1)..<group.count {
+                        let intersection = group[i].rect.intersection(group[j].rect)
+                        if !intersection.isNull && intersection.width > 2.0 && intersection.height > 2.0 {
+                            hasOverlap = true
+                            break outer
+                        }
+                    }
+                }
+            }
+            guard !hasOverlap else { continue }
+
+            // Even with Dock auto-hide enabled on a Desktop Space, AppKit reserves a ~4pt Dock
+            // activation strip along the Dock edge; only a Full Screen Space has zero Dock inset.
+            let noDockInset = abs(display.visibleFrame.minX - display.fullFrame.minX) <= 1.5
+                && abs(display.visibleFrame.maxX - display.fullFrame.maxX) <= 1.5
+                && abs(display.visibleFrame.maxY - display.fullFrame.maxY) <= 1.5
+
+            func matchesFullScreenVerticalSpan(_ rect: CGRect, id: Int) -> Bool {
+                guard abs(rect.maxY - display.fullFrame.maxY) <= 2.0 else { return false }
+                let coversTopMenuBar = abs(rect.minY - display.fullFrame.minY) <= 2.0
+                if coversTopMenuBar { return true }
+                if display.safeTopInset > 0,
+                   noDockInset,
+                   rect.minY >= display.fullFrame.minY - 2.0,
+                   rect.minY <= display.fullFrame.minY + display.safeTopInset + 6.0 {
+                    return true
+                }
+                // Hovering the top edge inside a Full Screen Space slides the temporary menu bar
+                // and titlebar down (~24..80pt) while keeping zero Dock inset and bottom alignment.
+                if previouslyFullScreenIDs.contains(id),
+                   noDockInset,
+                   rect.minY >= display.fullFrame.minY - 2.0,
+                   rect.minY <= display.fullFrame.minY + display.safeTopInset + 90.0 {
+                    return true
+                }
+                return false
+            }
+
+            if group.count == 1 {
+                let item = group[0]
+                guard matchesFullScreenVerticalSpan(item.rect, id: item.id) else { continue }
+                let spansFullWidth = abs(item.rect.minX - display.fullFrame.minX) <= 2.0
+                    && abs(item.rect.maxX - display.fullFrame.maxX) <= 2.0
+                let touchesSideInSplitView = noDockInset
+                    && item.rect.width >= display.fullFrame.width * 0.25
+                    && (abs(item.rect.minX - display.fullFrame.minX) <= 2.0
+                        || abs(item.rect.maxX - display.fullFrame.maxX) <= 2.0)
+                if spansFullWidth || touchesSideInSplitView {
+                    fullScreenIDs.insert(item.id)
+                }
+            } else if group.count == 2, noDockInset {
+                let sorted = group.sorted { $0.rect.minX < $1.rect.minX }
+                let left = sorted[0]
+                let right = sorted[1]
+                // macOS Split View Full Screen inserts a divider bar (>= 4pt) between the two panes,
+                // whereas TermYes packs two desktop columns edge-to-edge with 0pt seam.
+                let hasSplitViewDivider = (right.rect.minX - left.rect.maxX) >= 4.0
+                if hasSplitViewDivider,
+                   abs(left.rect.minX - display.fullFrame.minX) <= 2.0,
+                   abs(right.rect.maxX - display.fullFrame.maxX) <= 2.0,
+                   matchesFullScreenVerticalSpan(left.rect, id: left.id),
+                   matchesFullScreenVerticalSpan(right.rect, id: right.id) {
+                    fullScreenIDs.insert(left.id)
+                    fullScreenIDs.insert(right.id)
+                }
+            }
+        }
+        return fullScreenIDs
     }
 
     func readTerminalWindowIDs() -> [Int]? {
@@ -1312,9 +1634,13 @@ final class TerminalManager: NSObject, ObservableObject {
     private func targetWindowIDs(
         from liveWindows: [TerminalWindowState],
         onScreenIDs: Set<Int>,
+        fullScreenIDs: Set<Int> = [],
         restoreMinimized: Bool
     ) -> [Int] {
         liveWindows.compactMap { window in
+            guard !fullScreenIDs.contains(window.id) else {
+                return nil
+            }
             if restoreMinimized {
                 // Exclude visible, unminimized windows absent from WindowServer's onscreen list
                 // (ghost restored windows, native fullscreen windows, and windows on other Spaces).

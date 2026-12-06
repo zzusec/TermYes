@@ -23,6 +23,7 @@ struct MenuContinueRegression {
         terminalPollingLifecycle()
         realtimeAlignmentAndBadges()
         terminalResilienceRegressions()
+        nativeFullScreenLifecycle()
         shortcutFailures()
         try await scheduledContinue()
         try receiptValidation()
@@ -781,6 +782,211 @@ struct MenuContinueRegression {
     }
 
     @MainActor
+    static func nativeFullScreenLifecycle() {
+        // 1. Pure display geometry classification across notch MacBooks, external monitors, Split View, and Desktop zoom.
+        let notchDesktop = TerminalManager.DisplayGeometry(
+            fullFrame: CGRect(x: 0, y: 0, width: 1470, height: 956),
+            visibleFrame: CGRect(x: 0, y: 33, width: 1470, height: 837),
+            safeTopInset: 32
+        )
+        let notchDockHiddenDesktop = TerminalManager.DisplayGeometry(
+            fullFrame: CGRect(x: 0, y: 0, width: 1470, height: 956),
+            visibleFrame: CGRect(x: 0, y: 33, width: 1470, height: 919),
+            safeTopInset: 32
+        )
+        let notchFullScreenSpace = TerminalManager.DisplayGeometry(
+            fullFrame: CGRect(x: 0, y: 0, width: 1470, height: 956),
+            visibleFrame: CGRect(x: 0, y: 32, width: 1470, height: 924),
+            safeTopInset: 32
+        )
+        expect(
+            TerminalManager.detectFullScreenWindowIDs(
+                candidateIDs: [11556],
+                boundsByID: [11556: CGRect(x: 0, y: 0, width: 1470, height: 956)],
+                displays: [notchFullScreenSpace]
+            ) == [11556],
+            "Full-display Terminal window in Full Screen Space must be detected as native fullscreen"
+        )
+        expect(
+            TerminalManager.detectFullScreenWindowIDs(
+                candidateIDs: [11556],
+                boundsByID: [11556: CGRect(x: 0, y: 33, width: 1470, height: 923)],
+                displays: [notchFullScreenSpace]
+            ) == [11556],
+            "Notch-bezel-inset fullscreen Terminal window in Full Screen Space must be detected as native fullscreen"
+        )
+        expect(
+            TerminalManager.detectFullScreenWindowIDs(
+                candidateIDs: [11556],
+                boundsByID: [11556: CGRect(x: 0, y: 58, width: 1470, height: 898)],
+                displays: [notchFullScreenSpace],
+                previouslyFullScreenIDs: [11556]
+            ) == [11556],
+            "Hovering top menu bar / toolbar inside Full Screen Space must retain fullscreen classification"
+        )
+        expect(
+            TerminalManager.detectFullScreenWindowIDs(
+                candidateIDs: [11556],
+                boundsByID: [11556: CGRect(x: 0, y: 33, width: 1470, height: 837)],
+                displays: [notchDesktop]
+            ).isEmpty,
+            "Desktop zoomed window above Dock must never be mistaken for native fullscreen"
+        )
+        expect(
+            TerminalManager.detectFullScreenWindowIDs(
+                candidateIDs: [11556],
+                boundsByID: [11556: CGRect(x: 0, y: 33, width: 1470, height: 919)],
+                displays: [notchDockHiddenDesktop]
+            ).isEmpty,
+            "Desktop zoomed window with Dock auto-hide strip must never be mistaken for native fullscreen"
+        )
+        expect(
+            TerminalManager.detectFullScreenWindowIDs(
+                candidateIDs: [21, 22],
+                boundsByID: [
+                    21: CGRect(x: 0, y: 0, width: 1470, height: 956),
+                    22: CGRect(x: 735, y: 33, width: 735, height: 837)
+                ],
+                displays: [notchFullScreenSpace]
+            ).isEmpty,
+            "Overlapping windows on the same Space live on Desktop and must never be classified as native fullscreen"
+        )
+
+        let externalFullScreenSpace = TerminalManager.DisplayGeometry(
+            fullFrame: CGRect(x: 1470, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 1470, y: 0, width: 1920, height: 1080),
+            safeTopInset: 0
+        )
+        expect(
+            TerminalManager.detectFullScreenWindowIDs(
+                candidateIDs: [31],
+                boundsByID: [31: CGRect(x: 1470, y: 0, width: 955, height: 1080)],
+                displays: [externalFullScreenSpace]
+            ) == [31],
+            "Split View Full Screen Terminal paired with another app must be preserved without resizing"
+        )
+        expect(
+            TerminalManager.detectFullScreenWindowIDs(
+                candidateIDs: [31, 32],
+                boundsByID: [
+                    31: CGRect(x: 1470, y: 0, width: 955, height: 1080),
+                    32: CGRect(x: 2435, y: 0, width: 955, height: 1080)
+                ],
+                displays: [externalFullScreenSpace]
+            ) == [31, 32],
+            "Two Terminal windows in Split View Full Screen separated by macOS divider must both be preserved"
+        )
+
+        // 2. End-to-end 6-window -> Window ⑤ Full Screen (mid-animation + settled + menu bar hover) -> exit Full Screen.
+        var now = Date(timeIntervalSince1970: 1_700_000_000)
+        var liveWindows: [TerminalManager.TerminalWindowState] = (11...16).map {
+            .init(id: $0, visible: true, miniaturized: false)
+        }
+        var screenVisible = CGRect(x: 0, y: 86, width: 1470, height: 837)
+        let desktopBounds: [Int: CGRect] = [
+            11: CGRect(x: 0, y: 33, width: 490, height: 418),
+            12: CGRect(x: 490, y: 33, width: 490, height: 418),
+            13: CGRect(x: 980, y: 33, width: 490, height: 418),
+            14: CGRect(x: 980, y: 451, width: 490, height: 419),
+            15: CGRect(x: 490, y: 451, width: 490, height: 419),
+            16: CGRect(x: 0, y: 451, width: 490, height: 419)
+        ]
+        var boundsByID = desktopBounds
+        var fullScreenIDs: Set<Int> = []
+        let frontmostID: Int? = 15
+        var layoutWrites = 0
+        var writtenScripts: [String] = []
+
+        let fsManager = TerminalManager(
+            scriptExecutor: { source in
+                if source.contains("return liveWindowIDs") {
+                    return (makeSnapshotDescriptor(liveWindows), nil)
+                }
+                layoutWrites += 1
+                writtenScripts.append(source)
+                return (.init(boolean: true), nil)
+            },
+            windowServerDetails: {
+                .init(
+                    candidateIDs: Set(boundsByID.keys),
+                    onScreenIDs: Set(boundsByID.keys),
+                    fullScreenIDs: fullScreenIDs,
+                    boundsByID: boundsByID,
+                    frontmostCandidateID: frontmostID
+                )
+            },
+            visibleFrame: { screenVisible },
+            fullDisplayFrame: { CGRect(x: 0, y: 0, width: 1470, height: 956) },
+            primaryScreenMaxY: { 956 },
+            mouseButtonsPressed: { false },
+            nowProvider: { now },
+            layoutSettleGraceInterval: 0,
+            spaceTransitionGraceInterval: 0.70
+        )
+
+        fsManager.pollTerminalWindows(isHidden: false, isActive: true)
+        expect(layoutWrites == 1 && fsManager.terminalWindowCount == 6, "Initial 6-window desktop wall must tile once")
+        expect(fsManager.badgeNumber(for: 15) == 5 && fsManager.activeBadgePlacements.count == 6,
+               "Window 15 must hold permanent badge ⑤ on the 6-window wall")
+
+        // User clicks green Full Screen button on window 15 (⑤): Space switches immediately while bounds are mid-animation!
+        now = now.addingTimeInterval(0.20)
+        boundsByID = [15: CGRect(x: 180, y: 120, width: 1100, height: 720)]
+        fullScreenIDs = []
+        fsManager.pollTerminalWindows(isHidden: false, isActive: true)
+        expect(
+            layoutWrites == 1,
+            "Mid-animation entry into Full Screen Space must not fire applySingleWindowDefaultSize 120x30 shrinkage"
+        )
+        expect(fsManager.activeBadgePlacements.isEmpty, "Desktop badges must clear as soon as the Space switches")
+
+        // Still mid-animation at +0.35s: remains suppressed during Space transition grace window.
+        now = now.addingTimeInterval(0.15)
+        boundsByID = [15: CGRect(x: 40, y: 20, width: 1390, height: 910)]
+        fsManager.pollTerminalWindows(isHidden: false, isActive: true)
+        expect(layoutWrites == 1, "Space transition grace window must suppress layout writes until fullscreen settles")
+
+        // Full Screen settles at +0.80s: window 15 covers (0, 0, 1470, 956) and Dock/MenuBar vanish from visibleFrame.
+        now = now.addingTimeInterval(0.65)
+        boundsByID = [15: CGRect(x: 0, y: 0, width: 1470, height: 956)]
+        fullScreenIDs = [15]
+        screenVisible = CGRect(x: 0, y: 0, width: 1470, height: 956)
+        fsManager.pollTerminalWindows(isHidden: false, isActive: true)
+        expect(
+            layoutWrites == 1 && fsManager.terminalWindowCount == 0 && fsManager.activeBadgePlacements.isEmpty,
+            "Settled native fullscreen window must never be shrunk to 120x30 or covered by a titlebar badge"
+        )
+        expect(fsManager.badgeNumber(for: 15) == 5, "Permanent badge identity ⑤ must remain preserved while fullscreen")
+
+        // Hovering top of screen in Full Screen slides Menu Bar down (changing visibleFrame) -> still zero writes!
+        now = now.addingTimeInterval(1.0)
+        screenVisible = CGRect(x: 0, y: 0, width: 1470, height: 923)
+        fsManager.noteEnvironmentGeometryChanged()
+        fsManager.pollTerminalWindows(isHidden: false, isActive: true)
+        fsManager.reconcileScheduledTilePass(restoreMinimized: false)
+        expect(layoutWrites == 1, "Menu bar slide-down and follow-up passes inside Full Screen must emit zero AppleScripts")
+
+        // Single-window fullscreen case (all other windows closed while 15 stays in Full Screen): still untouched!
+        liveWindows = [.init(id: 15, visible: true, miniaturized: false)]
+        now = now.addingTimeInterval(1.0)
+        fsManager.pollTerminalWindows(isHidden: false, isActive: true)
+        expect(layoutWrites == 1, "A sole Terminal window in native Full Screen must also remain untouched")
+
+        // Restore all 6 windows and exit Full Screen back to Desktop Space -> all 6 windows re-tile cleanly with ①..⑥!
+        liveWindows = (11...16).map { .init(id: $0, visible: true, miniaturized: false) }
+        now = now.addingTimeInterval(1.0)
+        screenVisible = CGRect(x: 0, y: 86, width: 1470, height: 837)
+        boundsByID = desktopBounds
+        fullScreenIDs = []
+        fsManager.pollTerminalWindows(isHidden: false, isActive: true)
+        expect(
+            layoutWrites == 2 && fsManager.terminalWindowCount == 6 && fsManager.badgeNumber(for: 15) == 5,
+            "Exiting Full Screen back to Desktop Space must re-tile all 6 windows and preserve badge ⑤"
+        )
+        expect(writtenScripts.last?.contains("defaultCols") == false, "Returning to 6-window wall must run multi-window grid layout")
+    }
+
+    @MainActor
     static func snapshotFixtures(_ source: String) {
         let fixture = """
         script firstLiveWindow
@@ -952,6 +1158,64 @@ struct MenuContinueRegression {
                 && restored.atIndex(4)?.booleanValue == true
                 && restored.atIndex(5)?.booleanValue == false,
             "Closing down to one window must restore default 120x30 dimensions and center instead of filling the screen"
+        )
+
+        // Defense-in-depth: if a window already spans full display bounds in AppleScript, never overwrite its cols/rows/bounds.
+        var fullScreenScripts: [String] = []
+        let fsScriptManager = TerminalManager(scriptExecutor: { scriptSource in
+            fullScreenScripts.append(scriptSource)
+            return (.init(int32: 1), nil)
+        })
+        expect(
+            fsScriptManager.applySingleWindowDefaultSize(
+                windowID: 12,
+                within: CGRect(x: 0, y: 30, width: 1200, height: 800),
+                fullDisplayBounds: CGRect(x: 0, y: 0, width: 1200, height: 830),
+                safeTopInset: 32,
+                recenter: true
+            ),
+            "Single-window script with fullDisplayBounds must compile and execute"
+        )
+        let guardedFixtureSource = fullScreenScripts[0]
+        let guardedFixture = """
+        script targetWindow
+            property fixtureTabs : {1}
+            property fixtureVisible : true
+            property fixtureMiniaturized : false
+            property fixtureCols : 207
+            property fixtureRows : 56
+            property fixtureBounds : {0, 0, 1200, 830}
+        end script
+        script windowSource
+            property fixtureDefaultCols : 120
+            property fixtureDefaultRows : 30
+            property fixtureTargetWindow : targetWindow
+        end script
+        """
+        let adaptedGuarded = guardedFixtureSource
+            .replacingOccurrences(of: "tell application id \"com.apple.Terminal\"", with: "tell windowSource")
+            .replacingOccurrences(of: "number of columns of default settings", with: "fixtureDefaultCols of windowSource")
+            .replacingOccurrences(of: "number of rows of default settings", with: "fixtureDefaultRows of windowSource")
+            .replacingOccurrences(of: "first window whose id is currentID", with: "fixtureTargetWindow of windowSource")
+            .replacingOccurrences(of: "tabs of currentWindow", with: "fixtureTabs of currentWindow")
+            .replacingOccurrences(of: "miniaturized of currentWindow", with: "fixtureMiniaturized of currentWindow")
+            .replacingOccurrences(of: "visible of currentWindow", with: "fixtureVisible of currentWindow")
+            .replacingOccurrences(of: "number of columns of selected tab of currentWindow", with: "fixtureCols of currentWindow")
+            .replacingOccurrences(of: "number of rows of selected tab of currentWindow", with: "fixtureRows of currentWindow")
+            .replacingOccurrences(of: "bounds of currentWindow", with: "fixtureBounds of currentWindow")
+            .replacingOccurrences(of: "return count of targetWindowIDs", with: "return {fixtureCols of targetWindow, fixtureRows of targetWindow, fixtureBounds of targetWindow}")
+        var guardedError: NSDictionary?
+        let guardedResult = NSAppleScript(source: guardedFixture + "\n" + adaptedGuarded)!.executeAndReturnError(&guardedError)
+        let guardedBounds = guardedResult.atIndex(3)
+        expect(
+            guardedError == nil
+                && guardedResult.atIndex(1)?.int32Value == 207
+                && guardedResult.atIndex(2)?.int32Value == 56
+                && guardedBounds?.atIndex(1)?.int32Value == 0
+                && guardedBounds?.atIndex(2)?.int32Value == 0
+                && guardedBounds?.atIndex(3)?.int32Value == 1200
+                && guardedBounds?.atIndex(4)?.int32Value == 830,
+            "AppleScript defense-in-depth must leave fullscreen window cols, rows, and bounds completely untouched"
         )
     }
 

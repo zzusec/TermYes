@@ -1,3 +1,15 @@
+# TermYes v1.6.46
+
+## 简体中文
+
+- 修复将单个终端切入 macOS 原生全屏（或 Split View 分屏全屏）时触发 `SIGWINCH` 尺寸拉扯导致 `agy` 等行内 TUI 垂直错位重影的问题：实时识别处于原生全屏空间的终端窗口（兼容刘海屏安全区、外接显示器、全屏顶部菜单栏滑出与双窗口 Split View），跳过单窗口默认尺寸回写与网格重排并隐藏无标题栏时的悬浮角标（保留永久编号），同时在桌面与全屏空间切换动画窗口内暂缓被动缩窗且在 AppleScript 层增加全屏边界二次保护；退出全屏返回桌面后自动恢复完整网格排布与原有角标。
+- 新增刘海屏/外接屏/Split View 全屏几何判定、全屏过渡动画防抖、全屏菜单栏滑出保持及退出全屏恢复网格回归测试与 AppleScript 全屏防误写回归测试。
+
+## English
+
+- Fix `SIGWINCH` resize thrashing and vertical double-rendered lines in inline TUIs such as `agy` when entering macOS native Full Screen (or Split View Full Screen): detect native fullscreen Terminal windows across notched MacBooks, external displays, slide-down fullscreen menu bars, and Split View panes, skipping single-window `default settings` shrinkage, grid re-tiling, and titlebar badge overlays while preserving permanent badge identities, deferring passive single-window shrinkage across Space-transition animations, guarding fullscreen bounds inside AppleScript as defense-in-depth, and automatically restoring the tiled grid when exiting Full Screen.
+- Add automated regressions covering fullscreen display geometry classification, mid-animation Space-transition suppression, fullscreen menu-bar hover retention, post-fullscreen grid restoration, and AppleScript fullscreen bounds protection.
+
 # TermYes v1.6.45
 
 ## 简体中文
