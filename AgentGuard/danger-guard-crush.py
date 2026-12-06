@@ -10,10 +10,17 @@ import os
 import sys
 
 
+def _with_guidance(reason):
+    text = (reason or "").strip()
+    if "不要重复尝试" in text or "不要重试" in text or "别重试" in text:
+        return text
+    return text.rstrip("。；; ") + "；请改用安全方案；不要重复尝试或绕过守卫。"
+
+
 def emit(reason):
     print(json.dumps({
         "decision": "deny",
-        "reason": "[命令守卫] " + reason + " —— 别重试,换别的做法。",
+        "reason": "[命令守卫] " + _with_guidance(reason),
     }, ensure_ascii=False))
 
 
@@ -30,7 +37,7 @@ def main():
     level, reason = core.classify(cmd, data.get("cwd") or os.getcwd(), bypass=True)
     if level in ("block", "warn"):
         core.play_sound()
-        core.notify_user(cmd, reason)
+        core.notify_user(cmd, reason, structured=True)
         emit(reason)
 
 

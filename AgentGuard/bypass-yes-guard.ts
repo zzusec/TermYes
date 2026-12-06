@@ -9,7 +9,12 @@ export default function (pi: ExtensionAPI) {
 	const guard = path.join(here, "..", "guard", "termosaic", "pi", "danger-guard-pi.py");
 	pi.on("tool_call", async (event, ctx) => {
 		if (!isToolCallEventType("bash", event)) return;
-		const denied = (reason: string) => ({ block: true, reason: "[命令守卫] " + reason });
+		const withGuidance = (reason: string) => {
+			const text = reason.trim();
+			if (/不要重复尝试|不要重试|别重试/.test(text)) return text;
+			return text.replace(/[。；;\s]+$/, "") + "；请改用安全方案；不要重复尝试或绕过守卫。";
+		};
+		const denied = (reason: string) => ({ block: true, reason: "[命令守卫] " + withGuidance(reason) });
 		const command = event.input.command;
 		if (typeof command !== "string" || !command.trim()) return denied("无效的命令");
 		try {

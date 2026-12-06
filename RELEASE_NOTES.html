@@ -1,7 +1,20 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>RELEASE_NOTES - TermYes</title><style>
 body{max-width:960px;margin:40px auto;padding:0 24px;color:#202124;background:#fff;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:#075ab5}img{max-width:100%}pre{padding:16px;background:#f2f4f6;overflow:auto}code{font-size:.9em}table{border-collapse:collapse;width:100%;margin:20px 0}th,td{padding:8px 12px;border:1px solid #cdd2d8;text-align:left}h1,h2,h3{line-height:1.3}blockquote{margin-left:0;padding-left:20px;border-left:3px solid #adb5bd}@media print{body{max-width:none;margin:0;padding:0;font-size:11pt}pre{white-space:pre-wrap}a{color:inherit}h1,h2,h3{break-after:avoid}tr,img,pre{break-inside:avoid}}
-</style></head><body><h1>TermYes v1.6.44</h1>
+</style></head><body><h1>TermYes v1.6.45</h1>
+<h2>简体中文</h2>
+<ul>
+<li>修复命令守卫拦截提示向 <code>/dev/tty</code> 裸写导致 <code>agy</code> 等全屏/内联 TUI 花屏错位的问题：结构化 Hook 适配器统一通过宿主协议返回拒绝原因，不再直接写 <code>/dev/tty</code>；直接调用 <code>notify_user</code> 时通过 <code>termios.tcgetattr</code> 校验终端处于规范行缓冲且启用 <code>OPOST</code>/<code>ONLCR</code> 后才输出净化控制字符的提示，避免在 Raw / 非规范模式下产生无回车阶梯叠印与差异渲染器行号失步，同时保留提示音与可选通知中心横幅。</li>
+<li>统一补全全量十三类客户端适配器与插件向模型返回的拦截原因，明确附带「请改用安全方案；不要重复尝试或绕过守卫」提示，防止模型在命令被拒后盲目重试。</li>
+<li>新增真实 PTY Raw Mode / Cbreak / 关闭 <code>OPOST</code> 及全客户端结构化 Hook 零 <code>/dev/tty</code> 泄漏回归测试。</li>
+</ul>
+<h2>English</h2>
+<ul>
+<li>Fix full-screen and inline TUI screen corruption when AgentGuard blocks a command in <code>agy</code> and other TUI hosts: structured Hook adapters now report denials solely through the host JSON protocol without writing raw text to <code>/dev/tty</code>, and direct <code>notify_user</code> calls verify canonical cooked <code>termios</code> flags (<code>ICANON</code>, <code>ECHO</code>, <code>OPOST</code>, <code>ONLCR</code>) and strip control characters before writing, preventing stair-stepped output and differential renderer row desynchronization while preserving chime playback and optional Notification Center banners.</li>
+<li>Standardize model-facing denial reasons across all 13 client adapters and plugins to explicitly instruct the model to switch to a safe alternative without retrying or bypassing the guard.</li>
+<li>Add real-PTY regressions covering Raw Mode, cbreak, disabled <code>OPOST</code>, and zero <code>/dev/tty</code> leakage across all structured Hook adapters.</li>
+</ul>
+<h1>TermYes v1.6.44</h1>
 <h2>简体中文</h2>
 <ul>
 <li>修复终端卡住与 TUI 重绘错乱问题：消除定时跟进排布在已对齐窗口上的重复 <code>force</code> 重写，仅在实际边界偏离目标时才写回 <code>bounds</code>，并预编译缓存窗口快照 AppleScript，避免连续多轮 <code>SIGWINCH</code> 与同步 AppleEvent 阻塞 <code>Terminal.app</code> 主线程及输入法上下文。</li>

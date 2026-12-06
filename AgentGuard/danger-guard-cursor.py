@@ -10,11 +10,19 @@ import os
 import sys
 
 
+def _with_guidance(reason):
+    text = (reason or "").strip()
+    if "不要重复尝试" in text or "不要重试" in text or "别重试" in text:
+        return text
+    return text.rstrip("。；; ") + "；请改用安全方案；不要重复尝试或绕过守卫。"
+
+
 def emit(permission, reason):
+    agent_text = _with_guidance(reason) if permission == "deny" else reason
     print(json.dumps({
         "permission": permission,
         "userMessage": "[命令守卫] " + reason,
-        "agentMessage": "[命令守卫] 已拦下这条命令:" + reason + "。别重试,换别的做法。",
+        "agentMessage": "[命令守卫] 已拦下这条命令:" + agent_text,
     }, ensure_ascii=False))
 
 
@@ -37,7 +45,7 @@ def main():
     level, reason = core.classify(cmd, get_cwd(data))
     if level == "block":
         core.play_sound()
-        core.notify_user(cmd, reason)
+        core.notify_user(cmd, reason, structured=True)
         emit("deny", reason)
 
 if __name__ == "__main__":

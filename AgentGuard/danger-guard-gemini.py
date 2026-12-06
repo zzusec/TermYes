@@ -10,11 +10,18 @@ import os
 import sys
 
 
+def _with_guidance(reason):
+    text = (reason or "").strip()
+    if "不要重复尝试" in text or "不要重试" in text or "别重试" in text:
+        return text
+    return text.rstrip("。；; ") + "；请改用安全方案；不要重复尝试或绕过守卫。"
+
+
 def emit(reason):
     print(json.dumps({
         "decision": "deny",
-        "reason": "[命令守卫] " + reason,               # 给模型看的,作为工具错误返回
-        "systemMessage": "[命令守卫] 已拦截:" + reason,  # 给终端里的人看的
+        "reason": "[命令守卫] " + _with_guidance(reason),  # 给模型看的,作为工具错误返回
+        "systemMessage": "[命令守卫] 已拦截:" + reason,     # 给终端里的人看的
     }, ensure_ascii=False))
 
 
@@ -31,7 +38,7 @@ def main():
     level, reason = core.classify(cmd, data.get("cwd") or os.getcwd(), bypass=True)
     if level in ("block", "warn"):
         core.play_sound()
-        core.notify_user(cmd, reason)
+        core.notify_user(cmd, reason, structured=True)
         emit(reason)
 
 

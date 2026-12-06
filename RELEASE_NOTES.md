@@ -1,3 +1,17 @@
+# TermYes v1.6.45
+
+## 简体中文
+
+- 修复命令守卫拦截提示向 `/dev/tty` 裸写导致 `agy` 等全屏/内联 TUI 花屏错位的问题：结构化 Hook 适配器统一通过宿主协议返回拒绝原因，不再直接写 `/dev/tty`；直接调用 `notify_user` 时通过 `termios.tcgetattr` 校验终端处于规范行缓冲且启用 `OPOST`/`ONLCR` 后才输出净化控制字符的提示，避免在 Raw / 非规范模式下产生无回车阶梯叠印与差异渲染器行号失步，同时保留提示音与可选通知中心横幅。
+- 统一补全全量十三类客户端适配器与插件向模型返回的拦截原因，明确附带「请改用安全方案；不要重复尝试或绕过守卫」提示，防止模型在命令被拒后盲目重试。
+- 新增真实 PTY Raw Mode / Cbreak / 关闭 `OPOST` 及全客户端结构化 Hook 零 `/dev/tty` 泄漏回归测试。
+
+## English
+
+- Fix full-screen and inline TUI screen corruption when AgentGuard blocks a command in `agy` and other TUI hosts: structured Hook adapters now report denials solely through the host JSON protocol without writing raw text to `/dev/tty`, and direct `notify_user` calls verify canonical cooked `termios` flags (`ICANON`, `ECHO`, `OPOST`, `ONLCR`) and strip control characters before writing, preventing stair-stepped output and differential renderer row desynchronization while preserving chime playback and optional Notification Center banners.
+- Standardize model-facing denial reasons across all 13 client adapters and plugins to explicitly instruct the model to switch to a safe alternative without retrying or bypassing the guard.
+- Add real-PTY regressions covering Raw Mode, cbreak, disabled `OPOST`, and zero `/dev/tty` leakage across all structured Hook adapters.
+
 # TermYes v1.6.44
 
 ## 简体中文

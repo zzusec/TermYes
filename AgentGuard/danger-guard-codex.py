@@ -11,12 +11,20 @@ import sys
 EVENT = sys.argv[1] if len(sys.argv) > 1 else "PreToolUse"
 
 
+def _with_guidance(reason):
+    text = (reason or "").strip()
+    if "不要重复尝试" in text or "不要重试" in text or "别重试" in text:
+        return text
+    return text.rstrip("。；; ") + "；请改用安全方案；不要重复尝试或绕过守卫。"
+
+
 def out_pretooluse(decision, reason):
+    text = _with_guidance(reason) if decision == "deny" else reason
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": decision,
-            "permissionDecisionReason": "[命令守卫] " + reason,
+            "permissionDecisionReason": "[命令守卫] " + text,
         }
     }, ensure_ascii=False))
 
@@ -24,7 +32,8 @@ def out_pretooluse(decision, reason):
 def out_permission(behavior, message=None):
     decision = {"behavior": behavior}
     if message:
-        decision["message"] = "[命令守卫] " + message
+        text = _with_guidance(message) if behavior == "deny" else message
+        decision["message"] = "[命令守卫] " + text
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "PermissionRequest",
@@ -71,6 +80,7 @@ def main():
     if EVENT == "PermissionRequest":
         if level == "block":
             core.play_sound()
+            core.notify_user(cmd, reason, structured=True)
             out_permission("deny", reason)
         else:
             out_permission("allow", "未命中危险清单")
@@ -78,7 +88,7 @@ def main():
 
     if level == "block":
         core.play_sound()
-        core.notify_user(cmd, reason)
+        core.notify_user(cmd, reason, structured=True)
         out_pretooluse("deny", reason)
     elif updated_input is not None:
         print(json.dumps({

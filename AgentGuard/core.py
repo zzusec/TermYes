@@ -14,6 +14,10 @@ import re
 import shlex
 import subprocess
 import stat
+try:
+    import termios
+except ImportError:
+    termios = None
 import time
 
 import rules
@@ -436,30 +440,68 @@ def _osa_quote(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def notify_user(cmd, reason):
-    """把「为什么被拦」写到命令行,不等待输入、不弹系统对话框。
+def _sanitize_tty_text(value):
+    cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", str(value or ""))
+    return " ".join(cleaned.split())
 
-    提示直接写 /dev/tty,也就是你跑 Claude / CodeBuddy 的那个终端;
-    写不到就拉倒(TUI 可能重绘盖掉,CI 里压根没有 tty)。
-    rules.NOTIFY_CENTER = True 时额外发一条 macOS 通知中心横幅(不带按钮、不抢焦点)。
 
-    返回是否成功写到终端。声音由调用方在前面响(core.play_sound)。
+def _tty_supports_line_notice(fd):
+    """Return True only when fd is a canonical, output-processed shell tty.
+
+    Fullscreen and inline TUIs (Bubble Tea, Ink, Ratatui, cbreak/raw modes)
+    disable ICANON/ECHO and/or OPOST/ONLCR. Writing raw newlines to /dev/tty in
+    those modes stair-steps without carriage return and desynchronizes the host
+    TUI's differential cursor/row tracking.
+    """
+    if termios is None:
+        return False
+    try:
+        if not os.isatty(fd):
+            return False
+        attrs = termios.tcgetattr(fd)
+    except Exception:
+        return False
+    oflag = attrs[1]
+    lflag = attrs[3]
+    onlcr = getattr(termios, "ONLCR", 0)
+    return bool(
+        (lflag & termios.ICANON)
+        and (lflag & termios.ECHO)
+        and (oflag & termios.OPOST)
+        and (not onlcr or (oflag & onlcr))
+    )
+
+
+def notify_user(cmd, reason, structured=False, tty_path="/dev/tty"):
+    """把「为什么被拦」发给本地用户，不等待输入、不弹阻塞对话框。
+
+    宿主已通过结构化 Hook 协议渲染拒绝原因时（structured=True），或终端处于 Raw /
+    非规范 / 关闭 OPOST 模式（如 Bubble Tea、Ink、Ratatui 等全屏/内联 TUI）时，
+    禁止直接写 /dev/tty，避免无回车阶梯叠印及破坏宿主 TUI 行号同步造成花屏。
+    仅在普通规范行缓冲 shell 模式下直接调用时才向终端写入净化后的提示。
+    rules.NOTIFY_CENTER = True 时额外发一条 macOS 通知中心横幅（不带按钮、不抢焦点）。
+
+    返回是否实际写到终端。声音由调用方在前面响（core.play_sound）。
     """
     if os.environ.get("DANGER_GUARD_ASK") == "0":
         return False
-    shown = " ".join(cmd.split())[:400]
+    safe_reason = _sanitize_tty_text(reason)[:200]
+    shown = _sanitize_tty_text(cmd)[:400]
     text = ("[命令守卫] 已拦截:%s\n  %s\n  请改用安全方案；不要重复尝试或绕过守卫"
-            % (reason, shown))
+            % (safe_reason, shown))
     written = False
-    try:
-        fd = os.open("/dev/tty", os.O_WRONLY)
+    if not structured:
+        flags = os.O_WRONLY | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            os.write(fd, ("\n" + text + "\n").encode("utf-8"))
-            written = True
-        finally:
-            os.close(fd)
-    except Exception:
-        pass
+            fd = os.open(tty_path, flags)
+            try:
+                if _tty_supports_line_notice(fd):
+                    os.write(fd, ("\n" + text + "\n").encode("utf-8"))
+                    written = True
+            finally:
+                os.close(fd)
+        except Exception:
+            pass
     if getattr(rules, "NOTIFY_CENTER", False):
         try:
             subprocess.run(

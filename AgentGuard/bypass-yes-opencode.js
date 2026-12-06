@@ -25,7 +25,13 @@ export default {
 					} catch {
 						throw new Error("[命令守卫] 守卫异常或超时，已停止执行");
 					}
-					if (out?.level !== "safe") throw new Error("[命令守卫] " + (out?.reason || "无法判定命令") + "；请改用安全方案");
+					if (out?.level !== "safe") {
+						const rawReason = String(out?.reason || "无法判定命令").trim();
+						const fullReason = /不要重复尝试|不要重试|别重试/.test(rawReason)
+							? rawReason
+							: rawReason.replace(/[。；;\s]+$/, "") + "；请改用安全方案；不要重复尝试或绕过守卫。";
+						throw new Error("[命令守卫] " + fullReason);
+					}
 					return execute(input, context);
 				};
 			});

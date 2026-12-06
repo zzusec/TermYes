@@ -94,7 +94,10 @@ try {
 		assert.equal(originalCalls.length, previous, "a rejected bridge must never invoke the original execute");
 		count++;
 	};
-	for (const command of ["git reset --hard HEAD", "rm -rf /", "", "  ", null, 42]) {
+	for (const command of ["git reset --hard HEAD", "rm -rf /"]) {
+		await rejectWithoutExecution({ command }, /命令守卫[\s\S]*请改用安全方案；不要重复尝试或绕过守卫/);
+	}
+	for (const command of ["", "  ", null, 42]) {
 		await rejectWithoutExecution({ command });
 	}
 	await rejectWithoutExecution(undefined);
@@ -166,7 +169,9 @@ try {
 	check(await handler({ toolName: "read" }, ctx) === undefined, "pi skips non-shell tools");
 	check(await handler(event("git status"), ctx) === undefined, "pi permits normal calls");
 	for (const command of ["git reset --hard HEAD", "rm -rf /", ""]) {
-		check((await handler(event(command), ctx)).block === true, "pi blocks dangerous/invalid input");
+		const decision = await handler(event(command), ctx);
+		check(decision.block === true && decision.reason.includes("请改用安全方案；不要重复尝试或绕过守卫"),
+			"pi blocks dangerous/invalid input with non-retry guidance");
 	}
 	const pausedPi = realSpawn("/usr/bin/python3", ["-B", path.join(root, "AgentGuard/manage.py"),
 		"pause-client", "pi", "--minutes", "15", "--home", home], { env, encoding: "utf8" });

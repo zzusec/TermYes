@@ -7,14 +7,18 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import pty
 import re
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
+import tty
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1431,13 +1435,211 @@ def test_provider_switch_cannot_hide_managed_hook_edits():
             config.write_bytes(original)
 
 
+def _model_denial_text(client, output, event=None):
+    if event == "PermissionRequest":
+        return output["hookSpecificOutput"]["decision"]["message"]
+    if client == "cursor":
+        return output["agentMessage"]
+    if "hookSpecificOutput" in output:
+        return output["hookSpecificOutput"]["permissionDecisionReason"]
+    return output.get("permissionDecisionReason") or output.get("reason") or ""
+
+
+def _run_hook_with_ctty(script, raw_input, env, raw_mode=True, extra_args=()):
+    master, slave = pty.openpty()
+    if raw_mode:
+        tty.setraw(slave)
+    chunks = []
+    stop = threading.Event()
+
+    def drain():
+        while not stop.is_set():
+            ready, _, _ = select.select([master], [], [], 0.02)
+            if ready:
+                try:
+                    data = os.read(master, 4096)
+                    if data:
+                        chunks.append(data)
+                except OSError:
+                    break
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    runner = (
+        "import fcntl, os, runpy, sys, termios; "
+        "fd = int(sys.argv[1]); os.setsid(); "
+        "fcntl.ioctl(fd, termios.TIOCSCTTY, 0); os.close(fd); "
+        "sys.argv = sys.argv[2:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", runner, str(slave), str(script), *extra_args],
+            input=raw_input if isinstance(raw_input, str) else json.dumps(raw_input),
+            text=True,
+            capture_output=True,
+            env=env,
+            pass_fds=(slave,),
+            timeout=5,
+        )
+    finally:
+        stop.set()
+        reader.join(timeout=1)
+        os.close(slave)
+        os.close(master)
+    return result, b"".join(chunks)
+
+
+def test_raw_mode_and_structured_hooks_never_pollute_tty():
+    interactive_env = dict(ENV)
+    interactive_env.pop("DANGER_GUARD_ASK", None)
+    for raw_mode in (True, False):
+        mode_label = "raw TUI" if raw_mode else "canonical"
+        for client in manage.CLIENTS:
+            adapter = SOURCE / manage.CLIENTS[client][3]
+            result, leaked = _run_hook_with_ctty(
+                adapter, payload(client, "git reset --hard HEAD"), interactive_env, raw_mode=raw_mode)
+            check(result.returncode == 0, f"{client} ({mode_label}) exit 0: {result.stderr}")
+            output = json.loads(result.stdout)
+            check(denied(output), f"{client} ({mode_label}) denies dangerous command")
+            check(leaked == b"", f"{client} ({mode_label}) must never write raw bytes to /dev/tty: {leaked!r}")
+            if client not in ("pi", "opencode"):
+                text = _model_denial_text(client, output)
+                check("请改用安全方案；不要重复尝试或绕过守卫" in text,
+                      f"{client} ({mode_label}) model reason includes non-retry guidance: {text}")
+        result, leaked = _run_hook_with_ctty(
+            SOURCE / "danger-guard-codex.py",
+            payload("codex", "git reset --hard HEAD"),
+            interactive_env,
+            raw_mode=raw_mode,
+            extra_args=("PermissionRequest",),
+        )
+        output = json.loads(result.stdout)
+        check(result.returncode == 0 and denied(output) and leaked == b"",
+              f"codex PermissionRequest ({mode_label}) denies without /dev/tty writes")
+        check("请改用安全方案；不要重复尝试或绕过守卫" in _model_denial_text("codex", output, "PermissionRequest"),
+              f"codex PermissionRequest ({mode_label}) includes non-retry guidance")
+
+    # Exception fallback already carries retry prohibition and must not double-append guidance.
+    bad = hook("agy", "{bad-json")
+    check(bad["reason"].count("不要") == 1, "exception fallback does not duplicate retry suffix")
+
+    def read_pty_bytes(master):
+        out = []
+        while True:
+            ready, _, _ = select.select([master], [], [], 0.02)
+            if not ready:
+                break
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out.append(chunk)
+        return b"".join(out)
+
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("DANGER_GUARD_ASK", None)
+
+        # 1. Raw Mode (~ICANON, ~ECHO, ~OPOST), matching Bubble Tea / Ratatui fullscreen TUI.
+        master, slave = pty.openpty()
+        try:
+            tty.setraw(slave)
+            written = core.notify_user("git reset --hard HEAD", "丢弃改动", tty_path=os.ttyname(slave))
+            check(not written and read_pty_bytes(master) == b"",
+                  "notify_user suppresses /dev/tty writes in Raw Mode")
+        finally:
+            os.close(slave)
+            os.close(master)
+
+        # 2. Cbreak / Ink UV_TTY_MODE_RAW_VT (~ICANON, ~ECHO while OPOST|ONLCR stay set).
+        master, slave = pty.openpty()
+        try:
+            attrs = termios.tcgetattr(slave)
+            attrs[1] |= termios.OPOST | getattr(termios, "ONLCR", 0)
+            attrs[3] &= ~(termios.ICANON | termios.ECHO)
+            termios.tcsetattr(slave, termios.TCSANOW, attrs)
+            written = core.notify_user("git reset --hard HEAD", "丢弃改动", tty_path=os.ttyname(slave))
+            check(not written and read_pty_bytes(master) == b"",
+                  "notify_user suppresses /dev/tty writes when ICANON/ECHO are disabled even if OPOST is set")
+        finally:
+            os.close(slave)
+            os.close(master)
+
+        # 3. Canonical ICANON|ECHO with OPOST disabled (stair-step hazard).
+        master, slave = pty.openpty()
+        try:
+            attrs = termios.tcgetattr(slave)
+            attrs[1] &= ~termios.OPOST
+            attrs[3] |= termios.ICANON | termios.ECHO
+            termios.tcsetattr(slave, termios.TCSANOW, attrs)
+            written = core.notify_user("git reset --hard HEAD", "丢弃改动", tty_path=os.ttyname(slave))
+            check(not written and read_pty_bytes(master) == b"",
+                  "notify_user suppresses /dev/tty writes when OPOST is disabled")
+        finally:
+            os.close(slave)
+            os.close(master)
+
+        # 4. Non-tty regular file path must never be treated as a cooked terminal.
+        with tempfile.TemporaryDirectory(prefix="termyes-non-tty-") as tmp:
+            regular = Path(tmp) / "fake-tty"
+            regular.write_bytes(b"")
+            written = core.notify_user("git reset --hard HEAD", "丢弃改动", tty_path=str(regular))
+            check(not written and regular.read_bytes() == b"",
+                  "notify_user refuses non-tty file descriptors")
+
+        # 5. Canonical cooked shell mode writes sanitized CRLF-translated lines when structured=False,
+        #    and stays silent when structured=True or DANGER_GUARD_ASK=0.
+        master, slave = pty.openpty()
+        try:
+            slave_name = os.ttyname(slave)
+            check(not core.notify_user("git reset --hard HEAD", "丢弃改动",
+                                       structured=True, tty_path=slave_name)
+                  and read_pty_bytes(master) == b"",
+                  "structured=True skips /dev/tty even on a canonical cooked terminal")
+            with mock.patch.dict(os.environ, {"DANGER_GUARD_ASK": "0"}):
+                check(not core.notify_user("git reset --hard HEAD", "丢弃改动", tty_path=slave_name)
+                      and read_pty_bytes(master) == b"",
+                      "DANGER_GUARD_ASK=0 suppresses tty notice")
+            written = core.notify_user("echo \x1b[2J ; git reset --hard HEAD", "丢弃改动",
+                                       structured=False, tty_path=slave_name)
+            rendered = read_pty_bytes(master).decode("utf-8")
+            check(written and "\x1b" not in rendered and "\r\n" in rendered
+                  and "[命令守卫] 已拦截:丢弃改动" in rendered
+                  and "请改用安全方案；不要重复尝试或绕过守卫" in rendered,
+                  f"canonical cooked tty receives sanitized CRLF notice: {rendered!r}")
+        finally:
+            os.close(slave)
+            os.close(master)
+
+        # 6. Optional macOS Notification Center banner continues to fire when /dev/tty is suppressed.
+        master, slave = pty.openpty()
+        try:
+            tty.setraw(slave)
+            slave_name = os.ttyname(slave)
+            with mock.patch.object(core.rules, "NOTIFY_CENTER", True), \
+                    mock.patch.object(core.subprocess, "run") as notify_run:
+                check(not core.notify_user("rm -rf /", "禁止删除根目录",
+                                           structured=True, tty_path=slave_name),
+                      "structured NOTIFY_CENTER call returns False for tty write")
+                check(not core.notify_user("rm -rf /", "禁止删除根目录",
+                                           structured=False, tty_path=slave_name),
+                      "raw-mode NOTIFY_CENTER call returns False for tty write")
+                check(notify_run.call_count == 2 and read_pty_bytes(master) == b"",
+                      "NOTIFY_CENTER continues to work when /dev/tty writes are suppressed")
+        finally:
+            os.close(slave)
+            os.close(master)
+
+
 for regression in (
         test_concurrent_verification_preserves_other_clients,
         test_probe_timeout_kills_surviving_child,
         test_probe_path_matches_fingerprinted_cli,
         test_permission_cli_uses_install_lock,
         test_zcode_rebase_preserves_nested_events,
-        test_provider_switch_cannot_hide_managed_hook_edits):
+        test_provider_switch_cannot_hide_managed_hook_edits,
+        test_raw_mode_and_structured_hooks_never_pollute_tty):
     regression()
 
 print(f"Agent guard checks passed: {checks}; 13 adapters; real client/YOLO validation NOT performed.")
