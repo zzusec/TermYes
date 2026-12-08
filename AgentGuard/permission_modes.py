@@ -66,6 +66,12 @@ WRAPPER_FLAGS = {
     "copilot": ("--allow-all-tools",),
 }
 
+AGY_TERMINAL_SETTINGS_RELATIVE = Path(".gemini/antigravity-cli/settings.json")
+AGY_TERMINAL_SAFE_SETTINGS = {
+    "altScreenMode": "always",
+    "clearScrollbackOnResize": False,
+}
+
 
 def _checked_path(path):
     for parent in (path, *path.parents):
@@ -193,6 +199,30 @@ def _write_json(path, value):
         path,
         (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(),
     )
+
+
+def _agy_settings_path(home):
+    return home / AGY_TERMINAL_SETTINGS_RELATIVE
+
+
+def _agy_terminal_settings_ready(home):
+    path = _agy_settings_path(home)
+    _checked_path(path)
+    data = _read_json(path)
+    return all(data.get(key) == expected for key, expected in AGY_TERMINAL_SAFE_SETTINGS.items())
+
+
+def _ensure_agy_terminal_settings(home):
+    path = _agy_settings_path(home)
+    _checked_path(path)
+    data = _read_json(path)
+    changed = False
+    for key, expected in AGY_TERMINAL_SAFE_SETTINGS.items():
+        if data.get(key) != expected:
+            data[key] = expected
+            changed = True
+    if changed or not path.is_file():
+        _write_json(path, data)
 
 
 def _toml_string_value(literal):
@@ -468,6 +498,22 @@ for dir in "$HOME/.local/share/Termosaic/vendor/bin" "${{path[@]}}" {fallback}; 
       shift
       exec "$candidate" run "${{flags[@]}}" "$@"
     fi
+    if [[ "$client" == "agy" && -t 0 ]]; then
+      hangup_skip=0
+      for arg in "$@"; do
+        [[ "$arg" == "--" ]] && break
+        case "$arg" in
+          remote-control|--remote-control|--remote-control=*|-p|--print|--print=*|--prompt|--prompt=*|--version|-v|--help|-h)
+            hangup_skip=1; break ;;
+        esac
+      done
+      if [[ "$hangup_skip" == "0" ]]; then
+        hangup_guard_path="${{manage_path:h}}/tty_hangup_guard.py"
+        if [[ -r "$hangup_guard_path" ]]; then
+          /usr/bin/python3 -B "$hangup_guard_path" --daemon "$$" >/dev/null 2>&1 || true
+        fi
+      fi
+    fi
     exec "$candidate" "${{flags[@]}}" "$@"
   fi
 done
@@ -732,6 +778,25 @@ def inspect(home, client):
             and (home / ".local/bin" / name).read_bytes() == content
             for name in names
         )
+        if client == "agy":
+            try:
+                tui_ready = _agy_terminal_settings_ready(home)
+            except Exception as error:
+                result["permissionMode"] = " ".join(WRAPPER_FLAGS[client]) if managed else "default"
+                result["permissionReason"] = "配置无法读取：" + str(error)
+                return result
+            ready = managed and tui_ready
+            result["permissionMode"] = " ".join(WRAPPER_FLAGS[client]) if ready else "default"
+            result["permissionReady"] = ready
+            if not managed:
+                result["permissionReason"] = "需要安装或更新可执行的免确认启动 wrapper"
+            elif not tui_ready:
+                result["permissionReason"] = (
+                    "需要设置 altScreenMode=always 与 clearScrollbackOnResize=false，防止 Terminal 输入法卡死"
+                )
+            else:
+                result["permissionReason"] = "启动 wrapper 已强制免确认参数，已启用 altScreenMode=always 防 Terminal 输入法卡死"
+            return result
         result["permissionMode"] = " ".join(WRAPPER_FLAGS[client]) if managed else "default"
         result["permissionReady"] = managed
         result["permissionReason"] = (
@@ -773,6 +838,8 @@ def repair(home, client):
         )
     elif client in WRAPPER_FLAGS:
         _ensure_wrapper(home, client)
+        if client == "agy":
+            _ensure_agy_terminal_settings(home)
     after = inspect(home, client)
     return {**after, "repaired": bool(after["permissionReady"])}
 

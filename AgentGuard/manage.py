@@ -156,7 +156,7 @@ def verification_fingerprint(home, client):
                 "codebuddy": (".codebuddy/settings.local.json",),
                 "pi": (".pi/agent/settings.json", ".pi/agent/models.json", ".pi/agent/auth.json"),
                 "qoder": (".qoder/settings.local.json",),
-                "agy": (".gemini/config/config.json",),
+                "agy": (".gemini/config/config.json", ".gemini/antigravity-cli/settings.json"),
                 "opencode": (".config/opencode/opencode.json", ".config/opencode/opencode.jsonc"),
             }.get(client, ())
         ],

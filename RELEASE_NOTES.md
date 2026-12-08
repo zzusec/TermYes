@@ -1,3 +1,17 @@
+# TermYes v1.6.47
+
+## 简体中文
+
+- 修复在 `Terminal.app` 中使用 `agy` 输入（尤其拼写中文输入法候选词）时窗口频繁永久卡死的问题：根因为 `agy` 默认行内模式（`altScreenMode=default`、`clearScrollbackOnResize=true`）在主滚动缓冲区差异重绘与清屏时触发 `Terminal.app` 内部 `-[TTLogicalScreen expandUnicharOffsetCacheToLine:]` 抛出未捕获 `NSRangeException`，导致 `NSTextInputContext` 未回调 `completionHandler` 而永久锁死当前窗口的 `IMKInputSession`。现已在 `agy` 权限协调与自动修复链路中原子启用 `altScreenMode="always"` 与 `clearScrollbackOnResize=false`（完整保留原有模型、权限、状态栏与信任工作区配置），使交互式 `agy` 固定运行于独立备用屏幕缓冲区，从根源消除滚动行索引越界与输入法死锁。
+- 修复关闭卡死或普通 `agy` 终端窗口后后台残留孤儿 `agy` 进程（`PPID=1, TTY=??`）的问题：针对 `agy` 默认忽略 `SIGHUP` 的行为，新增独立会话守护 `tty_hangup_guard.py`，在受管交互式 `agy` 启动时零读取监听控制终端 `POLLHUP` 与目标进程 `kqueue` `EVFILT_PROC` 退出事件，在终端窗口关闭时自动发送 `SIGTERM`（超时回退 `SIGKILL`）优雅回收 `agy` 进程，正常退出时自动释放句柄零残留。
+- 新增 `agy` 备用屏幕安全设置幂等修复、符号链接防篡改及真实 PTY 断连优雅回收/`SIGKILL` 兜底回归测试。
+
+## English
+
+- Fix `agy` Terminal windows freezing permanently during keyboard and Chinese IME composition: in `agy`'s default inline mode (`altScreenMode=default`, `clearScrollbackOnResize=true`), primary scrollback differential redraws and scrollback clears trigger an uncaught `NSRangeException` inside `Terminal.app`'s `-[TTLogicalScreen expandUnicharOffsetCacheToLine:]`, unwinding `NSTextInputContext` without invoking its `completionHandler` and permanently deadlocking the window's `IMKInputSession`. `TermYes` now atomically enforces `altScreenMode="always"` and `clearScrollbackOnResize=false` in `~/.gemini/antigravity-cli/settings.json` while preserving all user permissions, models, `statusLine`, and `trustedWorkspaces`, keeping interactive `agy` in the fixed-height Alternate Screen buffer.
+- Fix orphaned background `agy` processes (`PPID=1, TTY=??`) accumulating after closing Terminal windows: because `agy` ignores `SIGHUP`, the managed interactive wrapper now launches a detached `tty_hangup_guard.py` watcher that monitors controlling-TTY `POLLHUP` alongside `kqueue` `EVFILT_PROC` exit events without reading stdin, delivering `SIGTERM` (with `SIGKILL` fallback) on window close and exiting immediately on normal CLI termination.
+- Add automated regressions covering idempotent `agy` Alternate Screen config repair, symlink protection, real-PTY hangup reaping, fd release on normal exit, and `SIGKILL` escalation.
+
 # TermYes v1.6.46
 
 ## 简体中文

@@ -4,9 +4,13 @@
 import json
 import os
 from pathlib import Path
+import pty
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -584,6 +588,180 @@ class PermissionModesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             modes.repair(self.home, "claude")
         self.assertEqual(target.read_text(), '{"custom":true}\n')
+
+    def test_agy_repair_enforces_terminal_safe_alt_screen_settings(self):
+        self.cli("agy")
+        modes._ensure_wrapper(self.home, "agy")
+        settings = self.home / ".gemini/antigravity-cli/settings.json"
+        self.assertFalse(modes.inspect(self.home, "agy")["permissionReady"])
+        user_settings = {
+            "model": "Gemini 4 Carbon (High)",
+            "permissions": {"allow": ["command(git status)"]},
+            "statusLine": {"enabled": True, "type": "command"},
+            "trustedWorkspaces": ["/Users/example"],
+            "altScreenMode": "default",
+            "clearScrollbackOnResize": True,
+        }
+        self.write(settings, json.dumps(user_settings))
+        self.assertFalse(modes.inspect(self.home, "agy")["permissionReady"])
+
+        repaired = modes.repair(self.home, "agy")
+        self.assertTrue(repaired["permissionReady"])
+        self.assertTrue(repaired["repaired"])
+        saved = json.loads(settings.read_text())
+        self.assertEqual(saved["altScreenMode"], "always")
+        self.assertIs(saved["clearScrollbackOnResize"], False)
+        self.assertEqual(saved["model"], user_settings["model"])
+        self.assertEqual(saved["permissions"], user_settings["permissions"])
+        self.assertEqual(saved["statusLine"], user_settings["statusLine"])
+        self.assertEqual(saved["trustedWorkspaces"], user_settings["trustedWorkspaces"])
+
+        first_bytes = settings.read_bytes()
+        again = modes.repair(self.home, "agy")
+        self.assertTrue(again["permissionReady"])
+        self.assertFalse(again["repaired"])
+        self.assertEqual(settings.read_bytes(), first_bytes)
+
+        settings.unlink()
+        symlink_target = self.write(self.home / "outside-agy.json", '{"altScreenMode":"default"}\n')
+        settings.symlink_to(symlink_target)
+        self.assertFalse(modes.inspect(self.home, "agy")["permissionReady"])
+        with self.assertRaises(ValueError):
+            modes.repair(self.home, "agy")
+        self.assertEqual(symlink_target.read_text(), '{"altScreenMode":"default"}\n')
+
+    def test_agy_interactive_wrapper_reaps_sighup_ignoring_cli_on_tty_close(self):
+        guard_src = Path(__file__).resolve().parents[1] / "AgentGuard/tty_hangup_guard.py"
+        shutil.copy2(guard_src, self.home / "tty_hangup_guard.py")
+        receipt = self.home / "agy-tty-receipt.json"
+        self.write(
+            self.bin / "agy",
+            "#!/usr/bin/python3\n"
+            "import json, os, pathlib, select, signal, sys, time, tty\n"
+            "receipt = pathlib.Path(" + repr(str(receipt)) + ")\n"
+            "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGINT, lambda *_: None)\n"
+            "line = ''\n"
+            "def on_term(sig, _frame):\n"
+            "    receipt.write_text(json.dumps({'pid': os.getpid(), 'sig': sig, 'line': line}))\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            "if '--quick-exit' in sys.argv:\n"
+            "    receipt.write_text(json.dumps({'pid': os.getpid(), 'quick': True}))\n"
+            "    sys.exit(23)\n"
+            "tty.setraw(0)\n"
+            "poller = select.poll()\n"
+            "poller.register(0, select.POLLIN)\n"
+            "os.write(1, b'READY\\r\\n')\n"
+            "buf = bytearray()\n"
+            "while poller.poll(3000):\n"
+            "    chunk = os.read(0, 64)\n"
+            "    if not chunk:\n"
+            "        break\n"
+            "    buf.extend(chunk)\n"
+            "    if b'\\n' in buf or b'\\r' in buf:\n"
+            "        break\n"
+            "line = buf.decode('utf-8', 'replace').strip()\n"
+            "os.write(1, ('ECHO:' + line + '\\r\\n').encode())\n"
+            "while True:\n"
+            "    poller.poll(200)\n",
+            True,
+        )
+        self.assertTrue(modes.repair(self.home, "agy")["permissionReady"])
+        env = {
+            **os.environ,
+            "PATH": str(self.bin),
+            "TERMYES_MANAGE_PY": str(self.manager()),
+        }
+
+        # 1. Interactive TTY session: preserves input, survives SIGINT, terminates cleanly on PTY close.
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            [str(self.home / ".local/bin/agy")],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            close_fds=True,
+            start_new_session=True,
+        )
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        os.close(slave)
+        captured = b""
+        deadline = time.monotonic() + 4.0
+        while b"READY" not in captured and time.monotonic() < deadline:
+            captured += os.read(master, 1024)
+        self.assertIn(b"READY", captured)
+
+        os.write(master, b"hello-termyes\n")
+        while b"ECHO:hello-termyes" not in captured and time.monotonic() < deadline:
+            captured += os.read(master, 1024)
+        self.assertIn(b"ECHO:hello-termyes", captured)
+
+        os.killpg(proc.pid, signal.SIGINT)
+        time.sleep(0.1)
+        self.assertIsNone(proc.poll())
+
+        os.close(master)
+        proc.wait(timeout=3.0)
+        recorded = json.loads(receipt.read_text())
+        self.assertEqual(recorded["pid"], proc.pid)
+        self.assertEqual(recorded["sig"], int(signal.SIGTERM))
+        self.assertEqual(recorded["line"], "hello-termyes")
+
+        # 2. Normal interactive exit keeps exact exit code and releases the guard's dup'd TTY fd.
+        receipt.unlink()
+        master2, slave2 = pty.openpty()
+        try:
+            proc2 = subprocess.Popen(
+                [str(self.home / ".local/bin/agy"), "--quick-exit"],
+                stdin=slave2,
+                stdout=slave2,
+                stderr=slave2,
+                env=env,
+                close_fds=True,
+                start_new_session=True,
+            )
+            os.close(slave2)
+            slave2 = None
+            self.assertEqual(proc2.wait(timeout=3.0), 23)
+            self.assertTrue(json.loads(receipt.read_text())["quick"])
+            # Once the CLI exits, tty_hangup_guard must exit via EVFILT_PROC and close its slave fd,
+            # causing master2 to observe EOF/EIO rather than blocking forever.
+            eof_deadline = time.monotonic() + 1.5
+            observed_eof = False
+            while time.monotonic() < eof_deadline:
+                try:
+                    os.set_blocking(master2, False)
+                    chunk = os.read(master2, 1024)
+                    if chunk == b"":
+                        observed_eof = True
+                        break
+                except BlockingIOError:
+                    time.sleep(0.02)
+                except OSError:
+                    observed_eof = True
+                    break
+            self.assertTrue(observed_eof)
+        finally:
+            if slave2 is not None:
+                os.close(slave2)
+            os.close(master2)
+
+        # 3. Stuck CLI ignoring SIGTERM as well is escalated to SIGKILL after grace_seconds.
+        import tty_hangup_guard
+        stubborn = subprocess.Popen(
+            ["/usr/bin/python3", "-B", "-c",
+             "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+             "print('STUBBORN', flush=True); time.sleep(30)"],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(stubborn.stdout.close)
+        self.addCleanup(lambda: stubborn.poll() is None and stubborn.kill())
+        self.assertEqual(stubborn.stdout.readline().strip(), "STUBBORN")
+        tty_hangup_guard._terminate_gracefully(stubborn.pid, grace_seconds=0.15)
+        self.assertEqual(stubborn.wait(timeout=2.0), -int(signal.SIGKILL))
 
 
 if __name__ == "__main__":
