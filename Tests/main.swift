@@ -141,4 +141,48 @@ let fourPacked = GridLayout.packTopLeftSnappedFrames(snapped: fourSnapped, slots
 expect(fourPacked[0].maxX == fourPacked[1].minX && fourPacked[3].maxX == fourPacked[2].minX, "Packed 2x2 columns must touch seamlessly")
 expect(fourPacked[0].maxY == fourPacked[3].minY && fourPacked[1].maxY == fourPacked[2].minY, "Packed 2x2 rows must touch seamlessly")
 
-print("GridLayout tests passed (1, 3, 4, 5, and 6 window cases plus clockwise advancement and character-cell snap packing).")
+// Upward-snapped or oversized Terminal windows must stay inside screenBounds so bottom rows never protrude behind the Dock.
+let dockBoundedScreen = CGRect(x: 0, y: 33, width: 1470, height: 841)
+let overflowFourSlots = [
+    CGRect(x: 0, y: 33, width: 735, height: 420),
+    CGRect(x: 735, y: 33, width: 735, height: 420),
+    CGRect(x: 735, y: 453, width: 735, height: 421),
+    CGRect(x: 0, y: 453, width: 735, height: 421)
+]
+let overflowFourSnapped = [
+    CGRect(x: 0, y: 33, width: 735, height: 422),
+    CGRect(x: 735, y: 33, width: 735, height: 422),
+    CGRect(x: 735, y: 451, width: 735, height: 423),
+    CGRect(x: 0, y: 451, width: 735, height: 423)
+]
+let overflowFourPacked = GridLayout.packTopLeftSnappedFrames(
+    snapped: overflowFourSnapped,
+    slots: overflowFourSlots,
+    within: dockBoundedScreen
+)
+expect(overflowFourPacked.allSatisfy { $0.minY >= dockBoundedScreen.minY && $0.maxY <= dockBoundedScreen.maxY },
+       "Packed 2x2 frames must never protrude past screenBounds.maxY into the Dock")
+expect(overflowFourPacked[2].minY == 451 && overflowFourPacked[3].minY == 451,
+       "Overflowing bottom-row windows must clamp flush with Dock top (maxY=874, y=451) instead of pushing to 455..878")
+
+let overflowThreeSlots = [
+    CGRect(x: 0, y: 33, width: 735, height: 420),
+    CGRect(x: 735, y: 33, width: 735, height: 841),
+    CGRect(x: 0, y: 453, width: 735, height: 421)
+]
+let overflowThreeSnapped = [
+    CGRect(x: 0, y: 33, width: 738, height: 422),
+    CGRect(x: 732, y: 33, width: 738, height: 841),
+    CGRect(x: 0, y: 451, width: 738, height: 423)
+]
+let overflowThreePacked = GridLayout.packTopLeftSnappedFrames(
+    snapped: overflowThreeSnapped,
+    slots: overflowThreeSlots,
+    within: dockBoundedScreen
+)
+expect(overflowThreePacked.allSatisfy {
+    $0.minX >= dockBoundedScreen.minX && $0.maxX <= dockBoundedScreen.maxX
+        && $0.minY >= dockBoundedScreen.minY && $0.maxY <= dockBoundedScreen.maxY
+}, "Odd 2-column packed frames must clamp both horizontally and vertically inside screenBounds")
+
+print("GridLayout tests passed (1, 3, 4, 5, and 6 window cases plus clockwise advancement, character-cell snap packing, and Dock-bound clamping).")

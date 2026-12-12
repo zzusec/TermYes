@@ -1,3 +1,19 @@
+# TermYes v1.6.48
+
+## 简体中文
+
+- 修复多终端窗口频繁上下抖动的问题：根因为 `TerminalManager` 长期缓存 `NSScreen` 实例导致程序坞（Dock）高度变化后仍沿用过期的 `visibleFrame`（将下排窗口持续推入程序坞区域，随后被 macOS 强行顶回，引发 0.2 秒周期的拉锯抖动）；现已改为按显示器 ID（`CGDirectDisplayID`）实时从 `NSScreen.screens` 读取最新屏幕几何，彻底消除过期屏幕边界。
+- 修复 `GridLayout.packTopLeftSnappedFrames` 未校验屏幕右边界与底边界的问题：字符网格向上吸附或超界时自动钳位至可见区边界内，严禁将底排窗口推入程序坞或屏幕外。
+- 优化纯位置偏移自愈与屏幕参数变更防抖：尺寸未变化的位置偏移改为单次直写目标紧凑坐标，不再先退回未紧凑网格再拉回导致上下跳动；无关的屏幕参数通知（如原彩显示/HDR）不再强行重排，短暂程序坞高度波动经 0.35 秒防抖吸收后再统一对齐。
+- 新增多窗口防程序坞越界、单次直写防跳动及程序坞短暂高度抖动防抖回归测试。
+
+## English
+
+- Fix multi-window Terminal layouts jittering vertically up and down: `TerminalManager` previously retained an `NSScreen` instance whose `visibleFrame` snapshot could go stale after Dock height changes (`NSScreen.isEqual:` matches by display ID), causing TermYes to push bottom-row windows behind the Dock while macOS repeatedly constrained them back up every 0.2s. `TerminalManager` now tracks `CGDirectDisplayID` and always resolves the live `NSScreen` from `NSScreen.screens`.
+- Clamp `GridLayout.packTopLeftSnappedFrames` strictly inside `screenBounds` horizontally and vertically so upward cell-snapped windows never protrude behind the Dock or past display edges.
+- Heal position-only drift in a single direct write to packed bounds (eliminating two-pass slot-then-pack vertical bounces), ignore no-op `didChangeScreenParametersNotification` events when `visibleFrame` is unchanged, and debounce transient Dock height oscillations for 0.35s before re-tiling once cleanly.
+- Add automated regressions for Dock-bound clamping, single-pass position-only drift healing, no-op screen parameter notifications, and transient Dock height debounce.
+
 # TermYes v1.6.47
 
 ## 简体中文

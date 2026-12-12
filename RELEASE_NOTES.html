@@ -1,7 +1,22 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>RELEASE_NOTES - TermYes</title><style>
 body{max-width:960px;margin:40px auto;padding:0 24px;color:#202124;background:#fff;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:#075ab5}img{max-width:100%}pre{padding:16px;background:#f2f4f6;overflow:auto}code{font-size:.9em}table{border-collapse:collapse;width:100%;margin:20px 0}th,td{padding:8px 12px;border:1px solid #cdd2d8;text-align:left}h1,h2,h3{line-height:1.3}blockquote{margin-left:0;padding-left:20px;border-left:3px solid #adb5bd}@media print{body{max-width:none;margin:0;padding:0;font-size:11pt}pre{white-space:pre-wrap}a{color:inherit}h1,h2,h3{break-after:avoid}tr,img,pre{break-inside:avoid}}
-</style></head><body><h1>TermYes v1.6.47</h1>
+</style></head><body><h1>TermYes v1.6.48</h1>
+<h2>简体中文</h2>
+<ul>
+<li>修复多终端窗口频繁上下抖动的问题：根因为 <code>TerminalManager</code> 长期缓存 <code>NSScreen</code> 实例导致程序坞（Dock）高度变化后仍沿用过期的 <code>visibleFrame</code>（将下排窗口持续推入程序坞区域，随后被 macOS 强行顶回，引发 0.2 秒周期的拉锯抖动）；现已改为按显示器 ID（<code>CGDirectDisplayID</code>）实时从 <code>NSScreen.screens</code> 读取最新屏幕几何，彻底消除过期屏幕边界。</li>
+<li>修复 <code>GridLayout.packTopLeftSnappedFrames</code> 未校验屏幕右边界与底边界的问题：字符网格向上吸附或超界时自动钳位至可见区边界内，严禁将底排窗口推入程序坞或屏幕外。</li>
+<li>优化纯位置偏移自愈与屏幕参数变更防抖：尺寸未变化的位置偏移改为单次直写目标紧凑坐标，不再先退回未紧凑网格再拉回导致上下跳动；无关的屏幕参数通知（如原彩显示/HDR）不再强行重排，短暂程序坞高度波动经 0.35 秒防抖吸收后再统一对齐。</li>
+<li>新增多窗口防程序坞越界、单次直写防跳动及程序坞短暂高度抖动防抖回归测试。</li>
+</ul>
+<h2>English</h2>
+<ul>
+<li>Fix multi-window Terminal layouts jittering vertically up and down: <code>TerminalManager</code> previously retained an <code>NSScreen</code> instance whose <code>visibleFrame</code> snapshot could go stale after Dock height changes (<code>NSScreen.isEqual:</code> matches by display ID), causing TermYes to push bottom-row windows behind the Dock while macOS repeatedly constrained them back up every 0.2s. <code>TerminalManager</code> now tracks <code>CGDirectDisplayID</code> and always resolves the live <code>NSScreen</code> from <code>NSScreen.screens</code>.</li>
+<li>Clamp <code>GridLayout.packTopLeftSnappedFrames</code> strictly inside <code>screenBounds</code> horizontally and vertically so upward cell-snapped windows never protrude behind the Dock or past display edges.</li>
+<li>Heal position-only drift in a single direct write to packed bounds (eliminating two-pass slot-then-pack vertical bounces), ignore no-op <code>didChangeScreenParametersNotification</code> events when <code>visibleFrame</code> is unchanged, and debounce transient Dock height oscillations for 0.35s before re-tiling once cleanly.</li>
+<li>Add automated regressions for Dock-bound clamping, single-pass position-only drift healing, no-op screen parameter notifications, and transient Dock height debounce.</li>
+</ul>
+<h1>TermYes v1.6.47</h1>
 <h2>简体中文</h2>
 <ul>
 <li>修复在 <code>Terminal.app</code> 中使用 <code>agy</code> 输入（尤其拼写中文输入法候选词）时窗口频繁永久卡死的问题：根因为 <code>agy</code> 默认行内模式（<code>altScreenMode=default</code>、<code>clearScrollbackOnResize=true</code>）在主滚动缓冲区差异重绘与清屏时触发 <code>Terminal.app</code> 内部 <code>-[TTLogicalScreen expandUnicharOffsetCacheToLine:]</code> 抛出未捕获 <code>NSRangeException</code>，导致 <code>NSTextInputContext</code> 未回调 <code>completionHandler</code> 而永久锁死当前窗口的 <code>IMKInputSession</code>。现已在 <code>agy</code> 权限协调与自动修复链路中原子启用 <code>altScreenMode="always"</code> 与 <code>clearScrollbackOnResize=false</code>（完整保留原有模型、权限、状态栏与信任工作区配置），使交互式 <code>agy</code> 固定运行于独立备用屏幕缓冲区，从根源消除滚动行索引越界与输入法死锁。</li>

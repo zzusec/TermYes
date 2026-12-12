@@ -108,8 +108,11 @@ final class TerminalManager: NSObject, ObservableObject {
     private var cachedSnapshotScript: NSAppleScript?
     private var lastLayoutWriteTime: Date = .distantPast
     private var needsEnvironmentRetile = false
+    private var pendingScreenChangeFrame: CGRect?
+    private var pendingScreenChangeSince: Date = .distantPast
+    private var screenChangeWakeupGeneration: UInt64 = 0
     private var orderedWindowIDs: [Int] = []
-    private var targetScreen: NSScreen?
+    private var targetDisplayID: CGDirectDisplayID?
     private var started = false
     private var dashboardRequested = false
     private var isTerminalCurrentlyActive = false
@@ -117,6 +120,7 @@ final class TerminalManager: NSObject, ObservableObject {
     private let badgeController: WindowBadgeController
     private let layoutSettleGraceInterval: TimeInterval
     private let spaceTransitionGraceInterval: TimeInterval
+    private let screenChangeDebounceInterval: TimeInterval
     private let scriptExecutor: ((String) -> (NSAppleEventDescriptor, NSDictionary?))?
     private let windowServerSnapshot: (() -> Set<Int>?)?
     private let windowServerDetails: (() -> WindowServerSnapshot?)?
@@ -141,6 +145,7 @@ final class TerminalManager: NSObject, ObservableObject {
         nowProvider: (() -> Date)? = nil,
         layoutSettleGraceInterval: TimeInterval? = nil,
         spaceTransitionGraceInterval: TimeInterval? = nil,
+        screenChangeDebounceInterval: TimeInterval? = nil,
         rendersBadges: Bool? = nil
     ) {
         let isInjectedTestInstance = scriptExecutor != nil
@@ -160,6 +165,7 @@ final class TerminalManager: NSObject, ObservableObject {
         self.nowProvider = nowProvider
         self.layoutSettleGraceInterval = layoutSettleGraceInterval ?? (isInjectedTestInstance ? 0 : 0.24)
         self.spaceTransitionGraceInterval = spaceTransitionGraceInterval ?? (isInjectedTestInstance ? 0 : 0.70)
+        self.screenChangeDebounceInterval = screenChangeDebounceInterval ?? (isInjectedTestInstance ? 0 : 0.35)
         self.badgeController = WindowBadgeController(rendersPanels: rendersBadges ?? !isInjectedTestInstance)
         super.init()
     }
@@ -219,7 +225,7 @@ final class TerminalManager: NSObject, ObservableObject {
         lastWindowServerFullScreenIDs = []
         deferredSpaceCandidateIDs = nil
         resetAlignmentBaseline()
-        targetScreen = screenUnderPointer() ?? NSScreen.main
+        selectTargetScreenUnderPointer()
 
         if let terminal = terminalApplication() {
             let wasHidden = terminal.isHidden
@@ -399,17 +405,26 @@ final class TerminalManager: NSObject, ObservableObject {
 
     private func observeEnvironmentChanges() {
         let center = NotificationCenter.default
-        let names: [Notification.Name] = [
-            NSApplication.didChangeScreenParametersNotification,
-            NSScroller.preferredScrollerStyleDidChangeNotification
-        ]
-        environmentObservers = names.map { name in
-            center.addObserver(forName: name, object: nil, queue: .main) { _ in
+        environmentObservers = [
+            center.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                Task { @MainActor in
+                    TerminalManager.shared.noteScreenParametersChanged()
+                }
+            },
+            center.addObserver(
+                forName: NSScroller.preferredScrollerStyleDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
                 Task { @MainActor in
                     TerminalManager.shared.noteEnvironmentGeometryChanged()
                 }
             }
-        }
+        ]
         let wsCenter = NSWorkspace.shared.notificationCenter
         let appSwitchNames: [Notification.Name] = [
             NSWorkspace.didActivateApplicationNotification,
@@ -448,7 +463,7 @@ final class TerminalManager: NSObject, ObservableObject {
     func noteActiveSpaceChanged() {
         lastSpaceChangeTime = currentTime()
         deferredSpaceCandidateIDs = nil
-        targetScreen = screenUnderPointer() ?? NSScreen.main
+        selectTargetScreenUnderPointer()
         if dashboardRequested, let snapshot = readWindowServerSnapshot(),
            !snapshot.onScreenIDs.isSuperset(of: lastTiledWindowIDs) {
             badgeController.clearVisibleBadges()
@@ -477,6 +492,32 @@ final class TerminalManager: NSObject, ObservableObject {
         }
     }
 
+    func noteScreenParametersChanged() {
+        // Screen parameter notifications also fire for color-profile, True Tone, HDR, and
+        // transient Dock icon animations without a lasting visibleFrame change. Wake polling
+        // so evaluateAlignmentAndHealIfNeeded() can inspect live NSScreen.screens and debounce
+        // real visibleFrame updates instead of blindly forcing a retile.
+        scheduleScreenChangeWakeup()
+    }
+
+    private func scheduleScreenChangeWakeup() {
+        guard pollTimer != nil else { return }
+        screenChangeWakeupGeneration &+= 1
+        let generation = screenChangeWakeupGeneration
+        let delay: TimeInterval
+        if screenChangeDebounceInterval > 0 {
+            let elapsed = currentTime().timeIntervalSince(pendingScreenChangeSince)
+            delay = max(0.08, screenChangeDebounceInterval - elapsed + 0.03)
+        } else {
+            delay = 0.08
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.pollTimer != nil,
+                  self.screenChangeWakeupGeneration == generation else { return }
+            self.pollTerminalState()
+        }
+    }
+
     func noteEnvironmentGeometryChanged() {
         needsEnvironmentRetile = true
         settledTiledBounds = [:]
@@ -493,6 +534,7 @@ final class TerminalManager: NSObject, ObservableObject {
     private func resetAlignmentBaseline() {
         expectedPackedBounds = [:]
         settledTiledBounds = [:]
+        pendingScreenChangeFrame = nil
         lastAttemptedDriftSignature = nil
         consecutiveUnchangedDriftAttempts = 0
         lastIncompleteSnapshotSignature = nil
@@ -591,7 +633,7 @@ final class TerminalManager: NSObject, ObservableObject {
             lastWindowServerFullScreenIDs = []
             deferredSpaceCandidateIDs = nil
             resetAlignmentBaseline()
-            targetScreen = activeScreen()
+            _ = activeScreen()
             updatePhase(.visible)
         }
 
@@ -689,14 +731,45 @@ final class TerminalManager: NSObject, ObservableObject {
             screenChanged = false
         }
 
-        if needsEnvironmentRetile || screenChanged {
+        if screenChanged, let currentScreenFrame {
+            if isMouseButtonPressed() {
+                if lastTiledWindowIDs.count >= 2 { updateAlignmentState(false) }
+                return
+            }
+            if screenChangeDebounceInterval > 0 {
+                let now = currentTime()
+                if let pending = pendingScreenChangeFrame,
+                   Self.framesMatch(pending, currentScreenFrame, tolerance: 0.5) {
+                    if now.timeIntervalSince(pendingScreenChangeSince) < screenChangeDebounceInterval {
+                        scheduleScreenChangeWakeup()
+                        return
+                    }
+                } else {
+                    pendingScreenChangeFrame = currentScreenFrame
+                    pendingScreenChangeSince = now
+                    scheduleScreenChangeWakeup()
+                    return
+                }
+            }
+            pendingScreenChangeFrame = nil
+            needsEnvironmentRetile = false
+            settledTiledBounds = [:]
+            if tileTerminalWindows(force: true, restoreMinimized: false),
+               let refreshed = readWindowServerSnapshot() {
+                refreshVisibleBadges(with: refreshed)
+            }
+            return
+        }
+        pendingScreenChangeFrame = nil
+
+        if needsEnvironmentRetile {
             if isMouseButtonPressed() {
                 needsEnvironmentRetile = true
                 if lastTiledWindowIDs.count >= 2 { updateAlignmentState(false) }
                 return
             }
             needsEnvironmentRetile = false
-            if lastTiledWindowIDs.count >= 2 || screenChanged {
+            if lastTiledWindowIDs.count >= 2 {
                 settledTiledBounds = [:]
                 if tileTerminalWindows(force: true, restoreMinimized: false),
                    let refreshed = readWindowServerSnapshot() {
@@ -787,10 +860,37 @@ final class TerminalManager: NSObject, ObservableObject {
         }
 
         settledTiledBounds = [:]
+        let canHealPositionDirectly = lastTiledWindowIDs.enumerated().allSatisfy { index, id in
+            guard let expected = expectedPackedBounds[id] else { return false }
+            let actual = actualFrames[index]
+            return abs(actual.width - expected.width) <= 2.0
+                && abs(actual.height - expected.height) <= 2.0
+        }
+        if canHealPositionDirectly {
+            let targetFrames = lastTiledWindowIDs.compactMap { expectedPackedBounds[$0] }
+            if targetFrames.count == lastTiledWindowIDs.count,
+               healPackedPositionsDirectly(windowIDs: lastTiledWindowIDs, frames: targetFrames),
+               let refreshed = readWindowServerSnapshot() {
+                refreshVisibleBadges(with: refreshed)
+            }
+            return
+        }
         if tileTerminalWindows(force: true, restoreMinimized: false),
            let refreshed = readWindowServerSnapshot() {
             refreshVisibleBadges(with: refreshed)
         }
+    }
+
+    private func healPackedPositionsDirectly(windowIDs: [Int], frames: [CGRect]) -> Bool {
+        guard let result = executeWindowBoundsWrite(windowIDs: windowIDs, frames: frames) else {
+            return false
+        }
+        if let applied = Self.parseAppliedBounds(result, expectedCount: windowIDs.count) {
+            expectedPackedBounds = Dictionary(uniqueKeysWithValues: zip(windowIDs, applied))
+        }
+        lastLayoutWriteTime = currentTime()
+        updateAlignmentState(true)
+        return true
     }
 
     private static func matchesGridSlot(actual: CGRect, slot: CGRect) -> Bool {
@@ -1354,12 +1454,29 @@ final class TerminalManager: NSObject, ObservableObject {
         return rects
     }
 
+    private static func displayID(for screen: NSScreen) -> CGDirectDisplayID? {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+            .map { CGDirectDisplayID($0.uint32Value) }
+    }
+
+    private func selectTargetScreenUnderPointer() {
+        let liveScreens = NSScreen.screens
+        let selected = screenUnderPointer(in: liveScreens) ?? NSScreen.main ?? liveScreens.first
+        targetDisplayID = selected.flatMap(Self.displayID(for:))
+    }
+
+    /// Always resolves the live NSScreen from NSScreen.screens by display ID instead of
+    /// returning a retained NSScreen instance whose visibleFrame snapshot becomes stale
+    /// when Dock height or display parameters change.
     private func activeScreen() -> NSScreen? {
-        if let targetScreen, NSScreen.screens.contains(targetScreen) {
-            return targetScreen
+        let liveScreens = NSScreen.screens
+        if let targetDisplayID,
+           let fresh = liveScreens.first(where: { Self.displayID(for: $0) == targetDisplayID }) {
+            return fresh
         }
-        targetScreen = screenUnderPointer() ?? NSScreen.main
-        return targetScreen
+        let selected = screenUnderPointer(in: liveScreens) ?? NSScreen.main ?? liveScreens.first
+        targetDisplayID = selected.flatMap(Self.displayID(for:))
+        return selected
     }
 
     private func readWindowServerSnapshot() -> WindowServerSnapshot? {
@@ -1741,8 +1858,8 @@ final class TerminalManager: NSObject, ObservableObject {
         )
     }
 
-    private func screenUnderPointer() -> NSScreen? {
+    private func screenUnderPointer(in screens: [NSScreen] = NSScreen.screens) -> NSScreen? {
         let pointer = NSEvent.mouseLocation
-        return NSScreen.screens.first(where: { $0.frame.contains(pointer) })
+        return screens.first(where: { $0.frame.contains(pointer) })
     }
 }

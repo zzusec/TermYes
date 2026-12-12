@@ -135,6 +135,16 @@ struct GridLayout {
 
         var packed = snapped
         let usesTwoColumnOddLayout = !count.isMultiple(of: 2)
+        let screenMinX = screenBounds.minX.rounded()
+        let screenMaxX = screenBounds.maxX.rounded()
+        let screenMinY = screenBounds.minY.rounded()
+        let screenMaxY = screenBounds.maxY.rounded()
+
+        func clampedOrigin(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat) -> CGPoint {
+            let clampedX = max(screenMinX, min(x, screenMaxX - width))
+            let clampedY = max(screenMinY, min(y, screenMaxY - height))
+            return CGPoint(x: clampedX, y: clampedY)
+        }
 
         if usesTwoColumnOddLayout {
             let minSlotX = slots.map(\.minX).min() ?? screenBounds.minX
@@ -154,24 +164,26 @@ struct GridLayout {
             let rightWidth = rightIndices.map { snapped[$0].width.rounded() }.max() ?? 0
             let totalWidth = leftWidth + rightWidth
             let startX = max(
-                screenBounds.minX.rounded(),
+                screenMinX,
                 (screenBounds.minX + floor((screenBounds.width - totalWidth) / 2)).rounded()
             )
-            let seamX = startX + leftWidth
+            let seamX = min(startX + leftWidth, screenMaxX)
 
-            var currentLeftY = screenBounds.minY.rounded()
+            var currentLeftY = screenMinY
             for index in leftIndices {
                 let w = snapped[index].width.rounded()
                 let h = snapped[index].height.rounded()
-                packed[index] = CGRect(x: seamX - w, y: currentLeftY, width: w, height: h)
+                let origin = clampedOrigin(x: seamX - w, y: currentLeftY, width: w, height: h)
+                packed[index] = CGRect(origin: origin, size: CGSize(width: w, height: h))
                 currentLeftY += h
             }
 
-            var currentRightY = screenBounds.minY.rounded()
+            var currentRightY = screenMinY
             for index in rightIndices {
                 let w = snapped[index].width.rounded()
                 let h = snapped[index].height.rounded()
-                packed[index] = CGRect(x: seamX, y: currentRightY, width: w, height: h)
+                let origin = clampedOrigin(x: seamX, y: currentRightY, width: w, height: h)
+                packed[index] = CGRect(origin: origin, size: CGSize(width: w, height: h))
                 currentRightY += h
             }
             return packed
@@ -204,7 +216,7 @@ struct GridLayout {
             }
             let totalWidth = colWidths.reduce(0, +)
             let startX = max(
-                screenBounds.minX.rounded(),
+                screenMinX,
                 (screenBounds.minX + floor((screenBounds.width - totalWidth) / 2)).rounded()
             )
             var colOrigins: [CGFloat] = []
@@ -214,37 +226,39 @@ struct GridLayout {
                 runningX += width
             }
 
-            var currentY = screenBounds.minY.rounded()
+            var currentY = screenMinY
             for row in rows {
                 let rowHeight = row.map { snapped[$0].height.rounded() }.max() ?? 0
                 for (col, index) in row.enumerated() {
                     let w = snapped[index].width.rounded()
                     let h = snapped[index].height.rounded()
-                    let x: CGFloat
+                    let rawX: CGFloat
                     if firstRowCount == 2 && col == 0 {
-                        x = colOrigins[1] - w
+                        rawX = colOrigins[1] - w
                     } else {
-                        x = colOrigins[col]
+                        rawX = colOrigins[col]
                     }
-                    packed[index] = CGRect(x: x, y: currentY, width: w, height: h)
+                    let origin = clampedOrigin(x: rawX, y: currentY, width: w, height: h)
+                    packed[index] = CGRect(origin: origin, size: CGSize(width: w, height: h))
                 }
                 currentY += rowHeight
             }
             return packed
         }
 
-        var currentY = screenBounds.minY.rounded()
+        var currentY = screenMinY
         for row in rows {
             let rowHeight = row.map { snapped[$0].height.rounded() }.max() ?? 0
             let rowWidth = row.map { snapped[$0].width.rounded() }.reduce(0, +)
             var runningX = max(
-                screenBounds.minX.rounded(),
+                screenMinX,
                 (screenBounds.minX + floor((screenBounds.width - rowWidth) / 2)).rounded()
             )
             for index in row {
                 let w = snapped[index].width.rounded()
                 let h = snapped[index].height.rounded()
-                packed[index] = CGRect(x: runningX, y: currentY, width: w, height: h)
+                let origin = clampedOrigin(x: runningX, y: currentY, width: w, height: h)
+                packed[index] = CGRect(origin: origin, size: CGSize(width: w, height: h))
                 runningX += w
             }
             currentY += rowHeight

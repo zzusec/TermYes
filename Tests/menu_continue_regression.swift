@@ -779,6 +779,161 @@ struct MenuContinueRegression {
         originShiftedBounds[21] = CGRect(x: 80, y: 90, width: 620, height: 790)
         convergenceManager.pollTerminalWindows(isHidden: false, isActive: false)
         expect(alignmentTransitions > transitionsAfterConvergence, "Real subsequent drift must still be detected")
+
+        // 4. Vertical jitter regressions:
+        //    (a) Upward-snapped 2x2 rows must clamp flush above Dock without a Pass-2 bounce to y=455..878;
+        //    (b) Position-only drift heals in one direct packed pass without bouncing lower rows to unpacked slots;
+        //    (c) No-op screen notifications and brief transient Dock height oscillations emit zero retiles,
+        //        while a sustained Dock change retiles exactly once after debounce.
+        func makeBoundsDescriptor(_ rects: [CGRect]) -> NSAppleEventDescriptor {
+            let list = NSAppleEventDescriptor.list()
+            for (index, rect) in rects.enumerated() {
+                let item = NSAppleEventDescriptor.list()
+                item.insert(.init(int32: Int32(rect.minX.rounded())), at: 1)
+                item.insert(.init(int32: Int32(rect.minY.rounded())), at: 2)
+                item.insert(.init(int32: Int32(rect.maxX.rounded())), at: 3)
+                item.insert(.init(int32: Int32(rect.maxY.rounded())), at: 4)
+                list.insert(item, at: index + 1)
+            }
+            return list
+        }
+
+        let fourLive: [TerminalManager.TerminalWindowState] = [31, 32, 33, 34].map {
+            .init(id: $0, visible: true, miniaturized: false)
+        }
+        let dockClampedBounds: [Int: CGRect] = [
+            31: CGRect(x: 0, y: 33, width: 735, height: 422),
+            32: CGRect(x: 735, y: 33, width: 735, height: 422),
+            33: CGRect(x: 735, y: 451, width: 735, height: 423),
+            34: CGRect(x: 0, y: 451, width: 735, height: 423)
+        ]
+        var dockWriteScripts: [String] = []
+        let dockManager = TerminalManager(
+            scriptExecutor: { source in
+                if source.contains("return liveWindowIDs") {
+                    return (makeSnapshotDescriptor(fourLive), nil)
+                }
+                dockWriteScripts.append(source)
+                return (makeBoundsDescriptor([
+                    dockClampedBounds[31]!,
+                    dockClampedBounds[32]!,
+                    dockClampedBounds[33]!,
+                    dockClampedBounds[34]!
+                ]), nil)
+            },
+            windowServerDetails: {
+                .init(
+                    candidateIDs: [31, 32, 33, 34],
+                    onScreenIDs: [31, 32, 33, 34],
+                    boundsByID: dockClampedBounds,
+                    frontmostCandidateID: 31
+                )
+            },
+            visibleFrame: { CGRect(x: 0, y: 82, width: 1470, height: 841) },
+            primaryScreenMaxY: { 956 },
+            mouseButtonsPressed: { false },
+            layoutSettleGraceInterval: 0
+        )
+        dockManager.pollTerminalWindows(isHidden: false, isActive: true)
+        expect(dockWriteScripts.count == 1,
+               "Upward-snapped 2x2 windows already clamped at y=451..874 must not trigger a second Dock-overflowing pack pass")
+        expect(!dockWriteScripts[0].contains("878"),
+               "Layout script must never push bottom-row Terminal windows past Dock top (874)")
+        for _ in 0..<5 {
+            dockManager.pollTerminalWindows(isHidden: false, isActive: true)
+        }
+        expect(dockWriteScripts.count == 1 && dockManager.isLayoutAligned,
+               "Dock-clamped 2x2 layout must settle immediately with zero vertical ping-pong writes")
+
+        // Position-only drift with downward-snapped packed rows must heal in 1 single direct write (no slot->pack bounce).
+        var packedNow = Date(timeIntervalSince1970: 1_700_001_000)
+        var packedScreen = CGRect(x: 0, y: 82, width: 1470, height: 841)
+        let packedBaseline: [Int: CGRect] = [
+            31: CGRect(x: 5, y: 33, width: 730, height: 407),
+            32: CGRect(x: 735, y: 33, width: 730, height: 407),
+            33: CGRect(x: 735, y: 440, width: 730, height: 407),
+            34: CGRect(x: 5, y: 440, width: 730, height: 407)
+        ]
+        var packedBounds = packedBaseline
+        var packedScripts: [String] = []
+        let jitterManager = TerminalManager(
+            scriptExecutor: { source in
+                if source.contains("return liveWindowIDs") {
+                    return (makeSnapshotDescriptor(fourLive), nil)
+                }
+                packedScripts.append(source)
+                if source.contains("{0, 453, 735, 874}") {
+                    // Simulate Pass 1 snapping downward to 730x407 at slot origins (453 for bottom row).
+                    return (makeBoundsDescriptor([
+                        CGRect(x: 0, y: 33, width: 730, height: 407),
+                        CGRect(x: 735, y: 33, width: 730, height: 407),
+                        CGRect(x: 735, y: 453, width: 730, height: 407),
+                        CGRect(x: 0, y: 453, width: 730, height: 407)
+                    ]), nil)
+                }
+                // Direct packed write returns packed positions without touching lower-row y=440.
+                return (makeBoundsDescriptor([
+                    packedBaseline[31]!,
+                    packedBaseline[32]!,
+                    packedBaseline[33]!,
+                    packedBaseline[34]!
+                ]), nil)
+            },
+            windowServerDetails: {
+                .init(
+                    candidateIDs: [31, 32, 33, 34],
+                    onScreenIDs: [31, 32, 33, 34],
+                    boundsByID: packedBounds,
+                    frontmostCandidateID: 31
+                )
+            },
+            visibleFrame: { packedScreen },
+            primaryScreenMaxY: { 956 },
+            mouseButtonsPressed: { false },
+            nowProvider: { packedNow },
+            layoutSettleGraceInterval: 0,
+            screenChangeDebounceInterval: 0.35
+        )
+        jitterManager.pollTerminalWindows(isHidden: false, isActive: true)
+        expect(packedScripts.count == 2, "Initial downward-snapped 2x2 layout should perform slot + pack passes")
+        jitterManager.pollTerminalWindows(isHidden: false, isActive: true)
+        expect(jitterManager.isLayoutAligned && packedScripts.count == 2, "Initial packed 2x2 layout must settle cleanly")
+
+        // Nudge window 31 position only (size unchanged) -> must heal in 1 single direct packed pass (never bouncing row 2 to y=453).
+        packedBounds[31] = CGRect(x: 45, y: 63, width: 730, height: 407)
+        jitterManager.pollTerminalWindows(isHidden: false, isActive: true)
+        expect(packedScripts.count == 3, "Position-only drift must heal in a single AppleScript write instead of a two-pass slot+pack bounce")
+        expect(packedScripts[2].contains("{5, 440, 735, 847}") && !packedScripts[2].contains("{0, 453,"),
+               "Direct position healing must target packed y=440 rather than bouncing lower windows back to unpacked slot y=453")
+        packedBounds = packedBaseline
+        jitterManager.pollTerminalWindows(isHidden: false, isActive: true)
+        expect(jitterManager.isLayoutAligned && packedScripts.count == 3, "Direct position heal must return to settled state")
+
+        // No-op screen parameter notification (True Tone / HDR / unrelated display event) must emit zero retiles.
+        jitterManager.noteScreenParametersChanged()
+        jitterManager.pollTerminalWindows(isHidden: false, isActive: true)
+        expect(packedScripts.count == 3, "Unchanged visibleFrame after screen parameter notification must not force a retile")
+
+        // Transient Dock height oscillation (841 -> 843 -> 841 within 0.35s debounce) must emit zero retiles.
+        packedNow = packedNow.addingTimeInterval(0.10)
+        packedScreen = CGRect(x: 0, y: 80, width: 1470, height: 843)
+        jitterManager.pollTerminalWindows(isHidden: false, isActive: true)
+        packedNow = packedNow.addingTimeInterval(0.15)
+        jitterManager.pollTerminalWindows(isHidden: false, isActive: true)
+        packedNow = packedNow.addingTimeInterval(0.10)
+        packedScreen = CGRect(x: 0, y: 82, width: 1470, height: 841)
+        jitterManager.pollTerminalWindows(isHidden: false, isActive: true)
+        expect(packedScripts.count == 3, "Brief transient Dock height blip must be absorbed by screen-change debounce with zero retiles")
+
+        // Sustained Dock height change held past 0.35s must retile once cleanly to the new visibleFrame.
+        packedNow = packedNow.addingTimeInterval(0.20)
+        packedScreen = CGRect(x: 0, y: 78, width: 1470, height: 845)
+        jitterManager.pollTerminalWindows(isHidden: false, isActive: true)
+        expect(packedScripts.count == 3, "New visibleFrame must wait for debounce interval before retiling")
+        packedNow = packedNow.addingTimeInterval(0.40)
+        jitterManager.pollTerminalWindows(isHidden: false, isActive: true)
+        expect(packedScripts.count == 4 && packedScripts[3].contains("878"),
+               "Sustained visibleFrame change after debounce must retile to the updated screen bounds")
     }
 
     @MainActor
