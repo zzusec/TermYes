@@ -1,3 +1,19 @@
+# TermYes v1.6.49
+
+## 简体中文
+
+- 新增单终端 4 分钟异常监控与自动恢复（「终端监控」菜单）：支持按圆圈编号（`①`、`②`、`③`…）针对任意单个或多个系统 `Terminal.app` 窗口独立开启后台巡检，并在已开启监控的非焦点窗口右上角展示青蓝守护角标（焦点激活窗口展示绿底青蓝内环），窗口关闭后自动清理绑定状态。
+- 智能区分「报错/断流停滞」与「超时卡死」并后台无感投递指令：每隔 4 分钟读取目标终端最新会话轮次输出，若命中流式断连或接口错误（如 `stream disconnected before completion: idle timeout waiting for SSE`、`502/503/504/529`、`ECONNRESET` 等）且经 1.5 秒复采确认屏幕已静止（不打断客户端内置自动重连倒计时），自动向该终端发送「重试」并双步补发回车以兼容 Codex/Claude 等 raw-mode TUI 的粘贴突发保护，全程不抢夺当前应用焦点；若终端连续满 20 分钟无任何实质输出进展（自动归一化单纯旋转 spinner 与等待耗时秒数），自动发送「继续」并回车提交。
+- 安全防误触保护：自动隔离上一轮已恢复的历史报错与模型正常总结语句，终端处于空闲裸 Shell（`zsh`/`bash` 等无前台任务进程）或底部输入框存在用户未提交草稿时自动跳过发送；同时提供立即检查、手动发送「重试」/「继续」与最近触发记录弹窗查看。
+- 新增单终端隔离巡检、SSE 断流重试、1.5 秒重连防抢话、历史报错隔离、20 分钟卡死续跑、双步回车提交、裸 Shell/草稿保护、监控角标状态及菜单像素尺寸预算回归测试。
+
+## English
+
+- Add per-terminal 4-minute health monitoring and automatic recovery (**Terminal Monitor** menu): enable monitoring independently on any `Terminal.app` window by badge (`①`, `②`, `③`…), render a blue guardian badge on non-focused monitored windows (and a cyan inner ring when focused), and automatically clean up closed windows.
+- Distinguish stopped stream/API errors from 20-minute stalls without stealing focus: inspect each monitored terminal every 4 minutes; when the latest turn ends on a stream disconnect or API error (such as `stream disconnected before completion: idle timeout waiting for SSE`, `502/503/504/529`, or `ECONNRESET`) and remains still across a 1.5s confirmation check (avoiding interference with active built-in reconnect timers), automatically deliver `重试` (Retry) followed by a separate Enter submission so raw-mode TUIs with paste-burst detection (such as OpenAI Codex and Claude Code) submit reliably in the background; when substantive output makes no progress for 20+ minutes (normalizing pure spinner glyphs and elapsed-time counters), automatically deliver `继续` (Continue).
+- Built-in false-positive and input safeguards: isolate historical errors from prior turns, ignore narrative assistant summaries mentioning error terms, skip idle shells (`zsh`/`bash` with no foreground job), and preserve uncommitted user drafts in the bottom prompt; includes manual Check Now / Retry / Continue actions and bounded scrollable trigger logs.
+- Add automated regressions covering per-window isolation, SSE disconnect retry, active-reconnect suppression, historical-error isolation, 20-minute stall continue, two-step raw-TUI Enter submission, idle-shell and draft protection, monitored window badges, and native menu pixel bounds.
+
 # TermYes v1.6.48
 
 ## 简体中文

@@ -8,19 +8,22 @@ struct WindowBadgePlacement: Equatable {
     let label: String
     let topLeftFrame: CGRect
     let isActive: Bool
+    let isMonitored: Bool
 
     init(
         windowID: Int,
         number: Int,
         label: String,
         topLeftFrame: CGRect,
-        isActive: Bool = false
+        isActive: Bool = false,
+        isMonitored: Bool = false
     ) {
         self.windowID = windowID
         self.number = number
         self.label = label
         self.topLeftFrame = topLeftFrame
         self.isActive = isActive
+        self.isMonitored = isMonitored
     }
 }
 
@@ -123,7 +126,8 @@ struct WindowBadgeTracker: Equatable {
         targetWindowIDs: [Int],
         boundsByID: [Int: CGRect],
         obscuringBoundsByID: [Int: [CGRect]] = [:],
-        activeWindowID: Int? = nil
+        activeWindowID: Int? = nil,
+        monitoredWindowIDs: Set<Int> = []
     ) -> [WindowBadgePlacement] {
         var seen = Set<Int>()
         var placements: [WindowBadgePlacement] = []
@@ -139,7 +143,8 @@ struct WindowBadgeTracker: Equatable {
                     number: number,
                     label: Self.circledLabel(for: number),
                     topLeftFrame: frame,
-                    isActive: id == activeWindowID
+                    isActive: id == activeWindowID,
+                    isMonitored: monitoredWindowIDs.contains(id)
                 )
             )
         }
@@ -167,6 +172,15 @@ private final class WindowBadgeView: NSView {
         }
     }
 
+    var isMonitored: Bool = false {
+        didSet {
+            if oldValue != isMonitored {
+                refreshAccessibilityLabel()
+                needsDisplay = true
+            }
+        }
+    }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
@@ -183,7 +197,16 @@ private final class WindowBadgeView: NSView {
 
     private func refreshAccessibilityLabel() {
         let symbol = WindowBadgeTracker.circledLabel(for: number)
-        setAccessibilityLabel(isActive ? "窗口 \(symbol)（当前激活）" : "窗口 \(symbol)")
+        switch (isActive, isMonitored) {
+        case (true, true):
+            setAccessibilityLabel("窗口 \(symbol)（当前激活，监控中）")
+        case (true, false):
+            setAccessibilityLabel("窗口 \(symbol)（当前激活）")
+        case (false, true):
+            setAccessibilityLabel("窗口 \(symbol)（监控中）")
+        case (false, false):
+            setAccessibilityLabel("窗口 \(symbol)")
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -205,10 +228,21 @@ private final class WindowBadgeView: NSView {
             if innerRingRect.width > 2, innerRingRect.height > 2 {
                 let innerRadius = innerRingRect.height / 2
                 let innerRing = NSBezierPath(roundedRect: innerRingRect, xRadius: innerRadius, yRadius: innerRadius)
-                NSColor(calibratedRed: 0.90, green: 1.0, blue: 0.93, alpha: 0.92).setStroke()
+                if isMonitored {
+                    NSColor(calibratedRed: 0.68, green: 0.96, blue: 1.0, alpha: 0.96).setStroke()
+                } else {
+                    NSColor(calibratedRed: 0.90, green: 1.0, blue: 0.93, alpha: 0.92).setStroke()
+                }
                 innerRing.lineWidth = 1.1
                 innerRing.stroke()
             }
+        } else if isMonitored {
+            NSColor(calibratedRed: 0.07, green: 0.44, blue: 0.78, alpha: 0.94).setFill()
+            path.fill()
+
+            NSColor(calibratedRed: 0.56, green: 0.88, blue: 1.0, alpha: 0.92).setStroke()
+            path.lineWidth = 1.4
+            path.stroke()
         } else {
             NSColor(calibratedRed: 0.14, green: 0.16, blue: 0.20, alpha: 0.88).setFill()
             path.fill()
@@ -237,10 +271,11 @@ private final class WindowBadgeView: NSView {
 private final class WindowBadgePanel: NSPanel {
     let badgeView: WindowBadgeView
 
-    init(frame: NSRect, number: Int, isActive: Bool) {
+    init(frame: NSRect, number: Int, isActive: Bool, isMonitored: Bool) {
         self.badgeView = WindowBadgeView(frame: NSRect(origin: .zero, size: frame.size))
         self.badgeView.number = number
         self.badgeView.isActive = isActive
+        self.badgeView.isMonitored = isMonitored
         super.init(
             contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -292,13 +327,15 @@ final class WindowBadgeController {
         targetWindowIDs: [Int],
         boundsByID: [Int: CGRect],
         obscuringBoundsByID: [Int: [CGRect]] = [:],
-        activeWindowID: Int? = nil
+        activeWindowID: Int? = nil,
+        monitoredWindowIDs: Set<Int> = []
     ) {
         let placements = tracker.visiblePlacements(
             targetWindowIDs: targetWindowIDs,
             boundsByID: boundsByID,
             obscuringBoundsByID: obscuringBoundsByID,
-            activeWindowID: activeWindowID
+            activeWindowID: activeWindowID,
+            monitoredWindowIDs: monitoredWindowIDs
         )
         activePlacements = placements
 
@@ -325,6 +362,7 @@ final class WindowBadgeController {
             if let existing = panels[placement.windowID] {
                 existing.badgeView.number = placement.number
                 existing.badgeView.isActive = placement.isActive
+                existing.badgeView.isMonitored = placement.isMonitored
                 if !WindowBadgeTracker.framesNearlyEqual(existing.frame, cocoaRect) {
                     existing.setFrame(cocoaRect, display: true)
                     existing.badgeView.frame = NSRect(origin: .zero, size: cocoaRect.size)
@@ -336,7 +374,8 @@ final class WindowBadgeController {
                 let panel = WindowBadgePanel(
                     frame: cocoaRect,
                     number: placement.number,
-                    isActive: placement.isActive
+                    isActive: placement.isActive,
+                    isMonitored: placement.isMonitored
                 )
                 panels[placement.windowID] = panel
                 panel.orderFrontRegardless()

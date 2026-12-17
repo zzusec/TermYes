@@ -112,6 +112,9 @@ final class TerminalManager: NSObject, ObservableObject {
     private var pendingScreenChangeSince: Date = .distantPast
     private var screenChangeWakeupGeneration: UInt64 = 0
     private var orderedWindowIDs: [Int] = []
+    private var lastReportedLiveWindowIDs: [Int] = []
+    private var monitoredBadgeWindowIDs: Set<Int> = []
+    var onWindowMembershipChanged: (() -> Void)?
     private var targetDisplayID: CGDirectDisplayID?
     private var started = false
     private var dashboardRequested = false
@@ -599,6 +602,10 @@ final class TerminalManager: NSObject, ObservableObject {
         isTerminalCurrentlyActive = false
         resetAlignmentBaseline()
         badgeController.resetAll()
+        if !lastReportedLiveWindowIDs.isEmpty {
+            lastReportedLiveWindowIDs = []
+            onWindowMembershipChanged?()
+        }
         if dashboardRequested { updatePhase(.terminalNotRunning) }
     }
 
@@ -701,8 +708,17 @@ final class TerminalManager: NSObject, ObservableObject {
             targetWindowIDs: visibleIDs,
             boundsByID: snapshot.boundsByID,
             obscuringBoundsByID: snapshot.obscuringBoundsByID,
-            activeWindowID: activeID
+            activeWindowID: activeID,
+            monitoredWindowIDs: monitoredBadgeWindowIDs
         )
+    }
+
+    func setMonitoredWindowIDs(_ windowIDs: Set<Int>) {
+        guard monitoredBadgeWindowIDs != windowIDs else { return }
+        monitoredBadgeWindowIDs = windowIDs
+        if dashboardRequested, let snapshot = readWindowServerSnapshot() {
+            refreshVisibleBadges(with: snapshot)
+        }
     }
 
     private func activeTerminalBadgeWindowID(
@@ -1090,6 +1106,10 @@ final class TerminalManager: NSObject, ObservableObject {
             liveWindowIDs: orderedWindowIDs,
             excludedWindowIDs: Set(continueWindowIDs.values)
         )
+        if orderedWindowIDs != lastReportedLiveWindowIDs {
+            lastReportedLiveWindowIDs = orderedWindowIDs
+            onWindowMembershipChanged?()
+        }
         let count = windowIDs.count
 
         // Entering macOS native Full Screen moves one window onto its own Space before its animated
@@ -1862,4 +1882,216 @@ final class TerminalManager: NSObject, ObservableObject {
         let pointer = NSEvent.mouseLocation
         return screens.first(where: { $0.frame.contains(pointer) })
     }
+
+    // MARK: - Per-Terminal Watchdog Automation
+
+    private static let watchdogWindowSummariesScriptSource = """
+    set summaries to {}
+    tell application id "com.apple.Terminal"
+        repeat with currentWindow in windows
+            try
+                set currentID to id of currentWindow
+                if class of currentID is integer then
+                    if currentID > 0 then
+                        if (count of tabs of currentWindow) > 0 then
+                            set winName to ""
+                            try
+                                set winName to name of currentWindow
+                            end try
+                            set tabBusy to false
+                            try
+                                set tabBusy to busy of selected tab of currentWindow
+                            end try
+                            set tabProcs to {}
+                            try
+                                set tabProcs to processes of selected tab of currentWindow
+                            end try
+                            set end of summaries to {currentID, winName, tabBusy, tabProcs}
+                        end if
+                    end if
+                end if
+            on error messageText number errorNumber
+                if errorNumber is -1743 then error messageText number errorNumber
+            end try
+        end repeat
+    end tell
+    return summaries
+    """
+
+    func readUserTerminalWindowSummaries() -> [TerminalWindowSummary]? {
+        guard scriptExecutor != nil || terminalApplication() != nil else {
+            return []
+        }
+        guard let result = executeAppleScript(Self.watchdogWindowSummariesScriptSource) else {
+            return nil
+        }
+        guard result.numberOfItems > 0 else {
+            badgeController.synchronizeIdentity(liveWindowIDs: [], excludedWindowIDs: [])
+            return []
+        }
+
+        struct RawItem {
+            let id: Int
+            let name: String
+            let isBusy: Bool
+            let processes: [String]
+        }
+
+        var rawItems: [RawItem] = []
+        rawItems.reserveCapacity(result.numberOfItems)
+        for index in 1...result.numberOfItems {
+            guard let item = result.atIndex(index),
+                  item.descriptorType == typeAEList,
+                  item.numberOfItems >= 4,
+                  let idDesc = item.atIndex(1),
+                  idDesc.descriptorType == typeSInt32 else { continue }
+            let id = Int(idDesc.int32Value)
+            guard id > 0 else { continue }
+            let name = item.atIndex(2)?.stringValue ?? ""
+            let isBusy = item.atIndex(3)?.booleanValue ?? false
+            let procs = Self.parseStringList(item.atIndex(4))
+            rawItems.append(RawItem(id: id, name: name, isBusy: isBusy, processes: procs))
+        }
+
+        let allLiveIDs = rawItems.map(\.id)
+        _ = stableWindowOrder(targetIDs: allLiveIDs, allLiveIDs: allLiveIDs)
+        let excluded = Set(continueWindowIDs.values)
+        badgeController.synchronizeIdentity(
+            liveWindowIDs: orderedWindowIDs,
+            excludedWindowIDs: excluded
+        )
+
+        var summaries: [TerminalWindowSummary] = []
+        for raw in rawItems where !excluded.contains(raw.id) {
+            guard let number = badgeController.badgeNumber(for: raw.id) else { continue }
+            summaries.append(
+                TerminalWindowSummary(
+                    windowID: raw.id,
+                    badgeNumber: number,
+                    badgeLabel: WindowBadgeTracker.circledLabel(for: number),
+                    windowName: raw.name,
+                    isBusy: raw.isBusy,
+                    processes: raw.processes
+                )
+            )
+        }
+        return summaries.sorted { $0.badgeNumber < $1.badgeNumber }
+    }
+
+    func readWatchdogObservation(windowID: Int) -> TerminalTabObservation? {
+        guard windowID > 0 else { return nil }
+        guard scriptExecutor != nil || terminalApplication() != nil else {
+            return nil
+        }
+        let source = """
+        tell application id "com.apple.Terminal"
+            if not (exists (first window whose id is \(windowID))) then
+                return {}
+            end if
+            set targetWindow to first window whose id is \(windowID)
+            if (count of tabs of targetWindow) is 0 then
+                return {}
+            end if
+            set winName to ""
+            try
+                set winName to name of targetWindow
+            end try
+            set tabBusy to false
+            try
+                set tabBusy to busy of selected tab of targetWindow
+            end try
+            set tabProcs to {}
+            try
+                set tabProcs to processes of selected tab of targetWindow
+            end try
+            set tabContents to ""
+            try
+                set tabContents to contents of selected tab of targetWindow
+            end try
+            return {winName, tabBusy, tabProcs, tabContents}
+        end tell
+        """
+        guard let result = executeAppleScript(source),
+              result.descriptorType == typeAEList,
+              result.numberOfItems >= 4 else {
+            return nil
+        }
+        let winName = result.atIndex(1)?.stringValue ?? ""
+        let isBusy = result.atIndex(2)?.booleanValue ?? false
+        let processes = Self.parseStringList(result.atIndex(3))
+        let contents = result.atIndex(4)?.stringValue ?? ""
+        return TerminalTabObservation(
+            windowID: windowID,
+            windowName: winName,
+            isBusy: isBusy,
+            processes: processes,
+            contents: contents
+        )
+    }
+
+    func sendWatchdogInput(windowID: Int, text: String) -> String? {
+        guard windowID > 0 else { return "无效的终端窗口 ID" }
+        guard scriptExecutor != nil || terminalApplication() != nil else {
+            return "Terminal 未运行"
+        }
+        let escaped = text
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        let source = """
+        tell application id "com.apple.Terminal"
+            if not (exists (first window whose id is \(windowID))) then
+                return "未找到目标终端窗口"
+            end if
+            set targetWindow to first window whose id is \(windowID)
+            if (count of tabs of targetWindow) is 0 then
+                return "目标终端窗口没有可用标签页"
+            end if
+            do script "\(escaped)" in selected tab of targetWindow
+            return ""
+        end tell
+        """
+        guard let result = executeAppleScript(source) else {
+            return "Terminal 自动化调用失败"
+        }
+        let message = result.stringValue ?? ""
+        return message.isEmpty ? nil : message
+    }
+
+    private static func parseStringList(_ descriptor: NSAppleEventDescriptor?) -> [String] {
+        guard let descriptor else { return [] }
+        if descriptor.descriptorType == typeAEList {
+            guard descriptor.numberOfItems > 0 else { return [] }
+            return (1...descriptor.numberOfItems).compactMap { descriptor.atIndex($0)?.stringValue }
+        }
+        if let single = descriptor.stringValue, !single.isEmpty {
+            return [single]
+        }
+        return []
+    }
+}
+
+extension TerminalWatchdogController {
+    static let shared: TerminalWatchdogController = {
+        let controller = TerminalWatchdogController()
+        controller.configure(
+            dependencies: Dependencies(
+                listWindows: { TerminalManager.shared.readUserTerminalWindowSummaries() },
+                readWindow: { TerminalManager.shared.readWatchdogObservation(windowID: $0) },
+                sendInput: { TerminalManager.shared.sendWatchdogInput(windowID: $0, text: $1) },
+                syncMonitoredBadges: { TerminalManager.shared.setMonitoredWindowIDs($0) },
+                now: { Date() },
+                sleep: { seconds in
+                    guard seconds > 0 else { return }
+                    let nanos = UInt64((seconds * 1_000_000_000).rounded())
+                    try? await Task.sleep(nanoseconds: nanos)
+                }
+            )
+        )
+        TerminalManager.shared.onWindowMembershipChanged = { [weak controller] in
+            controller?.refreshWindowList()
+        }
+        return controller
+    }()
 }

@@ -85,9 +85,12 @@ struct WindowBadgeTests {
         let inactiveApp = tracker.visiblePlacements(
             targetWindowIDs: [103, 101, 104],
             boundsByID: [103: leftTopSlot, 101: rightFullSlot, 104: leftBottomSlot],
-            activeWindowID: nil
+            activeWindowID: nil,
+            monitoredWindowIDs: [101, 104]
         )
         expect(inactiveApp.allSatisfy { !$0.isActive }, "When Terminal is not the active app, no badge should highlight green")
+        expect(inactiveApp.map(\.isMonitored) == [false, true, true],
+               "Monitored window IDs must retain their monitored state on window badges")
 
         // Finder window covering the right window's top-right corner hides only ① while keeping ③ and ② visible.
         let finderOverRight = CGRect(x: 1000, y: 20, width: 440, height: 500)

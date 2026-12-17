@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         GlobalHotKeyController.shared.activateSavedShortcut()
         LaunchAtLoginController.shared.refresh()
         TerminalManager.shared.start()
+        TerminalWatchdogController.shared.start()
         ScheduledContinueController.shared.start()
         AgentGuardController.shared.start()
         AgentAutoUpdateController.shared.start()
@@ -29,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        TerminalWatchdogController.shared.stop()
         AgentGuardController.shared.stop()
         AgentAutoUpdateController.shared.stop()
         if !UpdateController.shared.isInstallingUpdate {
@@ -41,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct TermYesApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var manager = TerminalManager.shared
+    @StateObject private var watchdog = TerminalWatchdogController.shared
     @StateObject private var hotKeys = GlobalHotKeyController.shared
     @StateObject private var scheduledContinue = ScheduledContinueController.shared
     @StateObject private var updater = UpdateController.shared
@@ -197,6 +200,60 @@ struct TermYesApp: App {
         })
     }
 
+    private func watchdogWindowMenu(_ summary: TerminalWindowSummary) -> some View {
+        let windowID = summary.windowID
+        let state = watchdog.monitorStates[windowID]
+        return Menu {
+            Toggle(
+                "启用 4 分钟监控",
+                isOn: Binding(
+                    get: { watchdog.isMonitoring(windowID) },
+                    set: { watchdog.setMonitoring($0, for: windowID) }
+                )
+            )
+            Text(MenuPresentation.title(watchdog.windowStatusDescription(for: windowID)))
+            if let schedule = watchdog.windowScheduleDescription(for: windowID) {
+                Text(MenuPresentation.title(schedule))
+            }
+            Divider()
+            Button(watchdog.inFlightWindowIDs.contains(windowID) ? "检查中…" : "立即检查") {
+                watchdog.checkNow(windowID: windowID)
+            }
+            .disabled(watchdog.inFlightWindowIDs.contains(windowID))
+            Button("发送「重试」") {
+                watchdog.triggerManualCommand(.retry, for: windowID)
+            }
+            Button("发送「继续」") {
+                watchdog.triggerManualCommand(.continueWork, for: windowID)
+            }
+            if let detail = state?.lastActionDetail, !detail.isEmpty {
+                Divider()
+                Button("最近触发记录…") {
+                    showIssue("\(summary.badgeLabel) 监控记录", detail: detail)
+                }
+            }
+        } label: {
+            Label(
+                MenuPresentation.title(watchdog.windowMenuLabel(for: summary)),
+                systemImage: watchdog.menuStatusIcon(for: windowID)
+            )
+        }
+    }
+
+    private func watchdogMenuEntries(_ windows: [TerminalWindowSummary]) -> AnyView {
+        let page = MenuPresentation.page(windows)
+        return AnyView(Group {
+            ForEach(page.visible) { summary in
+                watchdogWindowMenu(summary)
+            }
+            if !page.remaining.isEmpty {
+                Menu("更多终端") {
+                    watchdogMenuEntries(page.remaining)
+                }
+            }
+        })
+    }
+
     var body: some Scene {
         MenuBarExtra {
             if case .error(let error) = manager.phase {
@@ -225,6 +282,30 @@ struct TermYesApp: App {
                 }
                 Divider()
                 shortcutMenuContent
+            }
+            Menu(MenuPresentation.title(watchdog.rootMenuTitle)) {
+                if watchdog.terminalWindows.isEmpty {
+                    Text("当前无打开的终端窗口")
+                    Button("刷新终端列表") {
+                        watchdog.refreshWindowList()
+                    }
+                } else {
+                    if watchdog.monitoredCount > 0 {
+                        Button("全部立即检查") {
+                            watchdog.checkAllMonitoredNow()
+                        }
+                        Button("关闭全部监控") {
+                            watchdog.disableAllMonitoring()
+                        }
+                    } else {
+                        Text(MenuPresentation.title("报错发重试 · 卡 20 分钟发继续"))
+                    }
+                    Button("刷新终端列表") {
+                        watchdog.refreshWindowList()
+                    }
+                    Divider()
+                    watchdogMenuEntries(watchdog.terminalWindows)
+                }
             }
             Menu("命令守卫") {
                 if agentGuard.lastCheckFailed {

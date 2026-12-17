@@ -73,16 +73,23 @@ struct MenuPresentationTests {
             "zcode · v3.14.3",
         ]
         let root = productionRootMenu(agentNames: liveNames)
+        let watchdogMenu = root.items.first { $0.title.hasPrefix("终端监控") }?.submenu
+        let moreTerminalsMenu = watchdogMenu?.items.first { $0.title == "更多终端" }?.submenu
+        let singleTerminalMenu = watchdogMenu?.items.first { $0.title.hasPrefix("①") }?.submenu
         let guardMenu = root.items.first { $0.title == "命令守卫" }?.submenu
         let moreMenu = guardMenu?.items.first { $0.title == "更多 Agent" }?.submenu
         let updateMenu = guardMenu?.items.first { $0.title == "更新" }?.submenu
         let agentMenu = guardMenu?.items.first { $0.title.hasPrefix("Claude Code") }?.submenu
         expect(guardMenu != nil && moreMenu != nil && updateMenu != nil && agentMenu != nil, "Production menus must include nested Command Guard entries")
+        expect(watchdogMenu != nil && moreTerminalsMenu != nil && singleTerminalMenu != nil, "Production menus must include paginated Terminal Watchdog entries")
         expect(guardMenu?.items.contains { $0.title.contains("状态详情") } != true, "Command Guard must not expose 状态详情")
         expect(moreMenu?.items.contains { $0.title.contains("zcode") } == true, "The 7th Agent must move into 更多 Agent")
         expect(!(guardMenu?.items.contains { $0.title.contains("zcode") } ?? true), "Command Guard must not list more than six Agents")
         for named in [
             ("主菜单", root),
+            ("终端监控", watchdogMenu!),
+            ("更多终端", moreTerminalsMenu!),
+            ("单个终端", singleTerminalMenu!),
             ("命令守卫", guardMenu!),
             ("更多 Agent", moreMenu!),
             ("更新", updateMenu!),
@@ -112,16 +119,66 @@ struct MenuPresentationTests {
         let arrange = NSMenuItem(title: "自动排列", action: nil, keyEquivalent: "")
         arrange.submenu = NSMenu()
         root.addItem(arrange)
+        let watchdogItem = NSMenuItem(title: MenuPresentation.title("终端监控（2）"), action: nil, keyEquivalent: "")
+        watchdogItem.submenu = productionWatchdogMenu(terminalTitles: [
+            "① codex · 19:20 已发重试",
+            "② claude · 监控中",
+            "③ zsh（空闲）",
+            "④ gemini",
+            "⑤ opencode",
+            "⑥ pi",
+            "⑦ zcode",
+        ])
+        root.addItem(watchdogItem)
         let guardItem = NSMenuItem(title: "命令守卫", action: nil, keyEquivalent: "")
         guardItem.submenu = productionCommandGuardMenu(agentNames: agentNames)
         root.addItem(guardItem)
         root.addItem(.separator())
         root.addItem(withTitle: "登录时自动启动", action: nil, keyEquivalent: "")
-        root.addItem(withTitle: MenuPresentation.title("版本 v1.6.37"), action: nil, keyEquivalent: "")
+        root.addItem(withTitle: MenuPresentation.title("版本 v1.6.49"), action: nil, keyEquivalent: "")
         root.addItem(withTitle: "检查更新", action: nil, keyEquivalent: "")
         root.addItem(.separator())
         root.addItem(withTitle: "退出 TermYes", action: nil, keyEquivalent: "")
         return root
+    }
+
+    @MainActor
+    static func productionWatchdogMenu(terminalTitles: [String]) -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "全部立即检查", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "关闭全部监控", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "刷新终端列表", action: nil, keyEquivalent: "")
+        menu.addItem(.separator())
+        addWatchdogPages(to: menu, titles: terminalTitles)
+        return menu
+    }
+
+    @MainActor
+    static func addWatchdogPages(to menu: NSMenu, titles: [String]) {
+        let page = MenuPresentation.page(titles)
+        for title in page.visible {
+            let item = NSMenuItem(title: MenuPresentation.title(title), action: nil, keyEquivalent: "")
+            item.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)
+            let submenu = NSMenu()
+            submenu.addItem(withTitle: "启用 4 分钟监控", action: nil, keyEquivalent: "")
+            submenu.addItem(withTitle: MenuPresentation.title("19:20 报错已发「重试」"), action: nil, keyEquivalent: "")
+            submenu.addItem(withTitle: MenuPresentation.title("每 4 分钟检查 · 下次 19:24"), action: nil, keyEquivalent: "")
+            submenu.addItem(.separator())
+            submenu.addItem(withTitle: "立即检查", action: nil, keyEquivalent: "")
+            submenu.addItem(withTitle: "发送「重试」", action: nil, keyEquivalent: "")
+            submenu.addItem(withTitle: "发送「继续」", action: nil, keyEquivalent: "")
+            submenu.addItem(.separator())
+            submenu.addItem(withTitle: "最近触发记录…", action: nil, keyEquivalent: "")
+            item.submenu = submenu
+            menu.addItem(item)
+        }
+        if !page.remaining.isEmpty {
+            let more = NSMenuItem(title: "更多终端", action: nil, keyEquivalent: "")
+            let nested = NSMenu()
+            addWatchdogPages(to: nested, titles: page.remaining)
+            more.submenu = nested
+            menu.addItem(more)
+        }
     }
 
     @MainActor

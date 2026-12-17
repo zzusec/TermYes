@@ -9,4 +9,7 @@ assert "hideDashboardIfVisible" not in SOURCE, "Switching apps must leave Termin
 assert "MenuPresentation.detailsAlert" in SOURCE
 assert "agentMenuEntries" in SOURCE
 assert "更多 Agent" in SOURCE
+assert "watchdogMenuEntries" in SOURCE
+assert "更多终端" in SOURCE
+assert "启用 4 分钟监控" in SOURCE
 print("menu copy checks passed: 状态详情 removed; details stay in bounded alerts")

@@ -1,7 +1,22 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>RELEASE_NOTES - TermYes</title><style>
 body{max-width:960px;margin:40px auto;padding:0 24px;color:#202124;background:#fff;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:#075ab5}img{max-width:100%}pre{padding:16px;background:#f2f4f6;overflow:auto}code{font-size:.9em}table{border-collapse:collapse;width:100%;margin:20px 0}th,td{padding:8px 12px;border:1px solid #cdd2d8;text-align:left}h1,h2,h3{line-height:1.3}blockquote{margin-left:0;padding-left:20px;border-left:3px solid #adb5bd}@media print{body{max-width:none;margin:0;padding:0;font-size:11pt}pre{white-space:pre-wrap}a{color:inherit}h1,h2,h3{break-after:avoid}tr,img,pre{break-inside:avoid}}
-</style></head><body><h1>TermYes v1.6.48</h1>
+</style></head><body><h1>TermYes v1.6.49</h1>
+<h2>简体中文</h2>
+<ul>
+<li>新增单终端 4 分钟异常监控与自动恢复（「终端监控」菜单）：支持按圆圈编号（<code>①</code>、<code>②</code>、<code>③</code>…）针对任意单个或多个系统 <code>Terminal.app</code> 窗口独立开启后台巡检，并在已开启监控的非焦点窗口右上角展示青蓝守护角标（焦点激活窗口展示绿底青蓝内环），窗口关闭后自动清理绑定状态。</li>
+<li>智能区分「报错/断流停滞」与「超时卡死」并后台无感投递指令：每隔 4 分钟读取目标终端最新会话轮次输出，若命中流式断连或接口错误（如 <code>stream disconnected before completion: idle timeout waiting for SSE</code>、<code>502/503/504/529</code>、<code>ECONNRESET</code> 等）且经 1.5 秒复采确认屏幕已静止（不打断客户端内置自动重连倒计时），自动向该终端发送「重试」并双步补发回车以兼容 Codex/Claude 等 raw-mode TUI 的粘贴突发保护，全程不抢夺当前应用焦点；若终端连续满 20 分钟无任何实质输出进展（自动归一化单纯旋转 spinner 与等待耗时秒数），自动发送「继续」并回车提交。</li>
+<li>安全防误触保护：自动隔离上一轮已恢复的历史报错与模型正常总结语句，终端处于空闲裸 Shell（<code>zsh</code>/<code>bash</code> 等无前台任务进程）或底部输入框存在用户未提交草稿时自动跳过发送；同时提供立即检查、手动发送「重试」/「继续」与最近触发记录弹窗查看。</li>
+<li>新增单终端隔离巡检、SSE 断流重试、1.5 秒重连防抢话、历史报错隔离、20 分钟卡死续跑、双步回车提交、裸 Shell/草稿保护、监控角标状态及菜单像素尺寸预算回归测试。</li>
+</ul>
+<h2>English</h2>
+<ul>
+<li>Add per-terminal 4-minute health monitoring and automatic recovery (<strong>Terminal Monitor</strong> menu): enable monitoring independently on any <code>Terminal.app</code> window by badge (<code>①</code>, <code>②</code>, <code>③</code>…), render a blue guardian badge on non-focused monitored windows (and a cyan inner ring when focused), and automatically clean up closed windows.</li>
+<li>Distinguish stopped stream/API errors from 20-minute stalls without stealing focus: inspect each monitored terminal every 4 minutes; when the latest turn ends on a stream disconnect or API error (such as <code>stream disconnected before completion: idle timeout waiting for SSE</code>, <code>502/503/504/529</code>, or <code>ECONNRESET</code>) and remains still across a 1.5s confirmation check (avoiding interference with active built-in reconnect timers), automatically deliver <code>重试</code> (Retry) followed by a separate Enter submission so raw-mode TUIs with paste-burst detection (such as OpenAI Codex and Claude Code) submit reliably in the background; when substantive output makes no progress for 20+ minutes (normalizing pure spinner glyphs and elapsed-time counters), automatically deliver <code>继续</code> (Continue).</li>
+<li>Built-in false-positive and input safeguards: isolate historical errors from prior turns, ignore narrative assistant summaries mentioning error terms, skip idle shells (<code>zsh</code>/<code>bash</code> with no foreground job), and preserve uncommitted user drafts in the bottom prompt; includes manual Check Now / Retry / Continue actions and bounded scrollable trigger logs.</li>
+<li>Add automated regressions covering per-window isolation, SSE disconnect retry, active-reconnect suppression, historical-error isolation, 20-minute stall continue, two-step raw-TUI Enter submission, idle-shell and draft protection, monitored window badges, and native menu pixel bounds.</li>
+</ul>
+<h1>TermYes v1.6.48</h1>
 <h2>简体中文</h2>
 <ul>
 <li>修复多终端窗口频繁上下抖动的问题：根因为 <code>TerminalManager</code> 长期缓存 <code>NSScreen</code> 实例导致程序坞（Dock）高度变化后仍沿用过期的 <code>visibleFrame</code>（将下排窗口持续推入程序坞区域，随后被 macOS 强行顶回，引发 0.2 秒周期的拉锯抖动）；现已改为按显示器 ID（<code>CGDirectDisplayID</code>）实时从 <code>NSScreen.screens</code> 读取最新屏幕几何，彻底消除过期屏幕边界。</li>
