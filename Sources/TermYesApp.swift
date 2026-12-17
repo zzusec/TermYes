@@ -65,6 +65,34 @@ struct TermYesApp: App {
         }
     }
 
+    private func promptCustomWatchdogInterval(for summary: TerminalWindowSummary) {
+        let windowID = summary.windowID
+        let alert = NSAlert()
+        alert.messageText = MenuPresentation.title("\(summary.badgeLabel) 自定义检测间隔")
+        alert.informativeText = "可输入「4分30秒」「4:30」「4m30s」「4.5」（分钟）或「270s」（10 秒 ～ 24 小时），确认后立即对该终端开启监控。"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "确定并开启")
+        alert.addButton(withTitle: "取消")
+
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.stringValue = watchdog.intervalTitle(for: windowID)
+        field.placeholderString = "例如：4分30秒 或 4:30"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let raw = field.stringValue
+        guard let seconds = TerminalHealthAnalyzer.parseInterval(raw) else {
+            showIssue(
+                "检测间隔格式无效",
+                detail: "无法解析「\(raw)」。\n请输入 10 秒 ～ 24 小时之间的时长，例如：4分30秒、4:30、4m30s、4.5 或 270s。"
+            )
+            return
+        }
+        watchdog.setCheckInterval(seconds, for: windowID, enableMonitoring: true)
+    }
+
     private var detectedAgents: [AgentGuardClient] {
         agentGuard.clients.filter(\.detected)
     }
@@ -200,17 +228,51 @@ struct TermYesApp: App {
         })
     }
 
+    private func watchdogIntervalMenu(for summary: TerminalWindowSummary) -> some View {
+        let windowID = summary.windowID
+        let current = watchdog.effectiveCheckInterval(for: windowID)
+        let presets = TerminalHealthAnalyzer.presetIntervals
+        let hasCustomValue = !presets.contains { abs($0 - current) < 0.5 }
+        return Menu(MenuPresentation.title("检测间隔：\(watchdog.intervalTitle(for: windowID))")) {
+            if hasCustomValue {
+                Toggle(
+                    MenuPresentation.title("\(TerminalHealthAnalyzer.formatInterval(current))（自定义）"),
+                    isOn: Binding(get: { true }, set: { _ in watchdog.setCheckInterval(current, for: windowID, enableMonitoring: true) })
+                )
+                Divider()
+            }
+            ForEach(presets, id: \.self) { preset in
+                Toggle(
+                    MenuPresentation.title(TerminalHealthAnalyzer.formatInterval(preset)),
+                    isOn: Binding(
+                        get: { abs(current - preset) < 0.5 },
+                        set: { selected in
+                            if selected {
+                                watchdog.setCheckInterval(preset, for: windowID, enableMonitoring: true)
+                            }
+                        }
+                    )
+                )
+            }
+            Divider()
+            Button("自定义间隔…") {
+                promptCustomWatchdogInterval(for: summary)
+            }
+        }
+    }
+
     private func watchdogWindowMenu(_ summary: TerminalWindowSummary) -> some View {
         let windowID = summary.windowID
         let state = watchdog.monitorStates[windowID]
         return Menu {
             Toggle(
-                "启用 4 分钟监控",
+                MenuPresentation.title("启用监控（每 \(watchdog.intervalTitle(for: windowID))）"),
                 isOn: Binding(
                     get: { watchdog.isMonitoring(windowID) },
                     set: { watchdog.setMonitoring($0, for: windowID) }
                 )
             )
+            watchdogIntervalMenu(for: summary)
             Text(MenuPresentation.title(watchdog.windowStatusDescription(for: windowID)))
             if let schedule = watchdog.windowScheduleDescription(for: windowID) {
                 Text(MenuPresentation.title(schedule))

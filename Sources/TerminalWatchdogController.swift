@@ -56,10 +56,126 @@ enum TerminalHealthVerdict: Equatable {
 
 enum TerminalHealthAnalyzer {
     static let checkInterval: TimeInterval = 4 * 60
+    static let minimumCheckInterval: TimeInterval = 10
+    static let maximumCheckInterval: TimeInterval = 24 * 60 * 60
+    static let presetIntervals: [TimeInterval] = [60, 120, 240, 270, 300, 600]
     static let stallTimeout: TimeInterval = 20 * 60
     static let stallEvaluationTolerance: TimeInterval = 5
     static let stillnessConfirmDelay: TimeInterval = 1.5
     static let submitEnterDelay: TimeInterval = 0.25
+
+    static func parseInterval(_ rawInput: String) -> TimeInterval? {
+        let normalized = rawInput
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "：", with: ":")
+            .replacingOccurrences(of: "．", with: ".")
+            .replacingOccurrences(of: "。", with: ".")
+        guard !normalized.isEmpty else { return nil }
+
+        var totalSeconds: Double?
+
+        if normalized.contains(":") {
+            let parts = normalized.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            if parts.count == 2,
+               let minutes = Double(parts[0].trimmingCharacters(in: .whitespaces)),
+               let seconds = Double(parts[1].trimmingCharacters(in: .whitespaces)),
+               minutes >= 0, seconds >= 0, seconds < 60 {
+                totalSeconds = minutes * 60 + seconds
+            } else if parts.count == 3,
+                      let hours = Double(parts[0].trimmingCharacters(in: .whitespaces)),
+                      let minutes = Double(parts[1].trimmingCharacters(in: .whitespaces)),
+                      let seconds = Double(parts[2].trimmingCharacters(in: .whitespaces)),
+                      hours >= 0, minutes >= 0, minutes < 60, seconds >= 0, seconds < 60 {
+                totalSeconds = hours * 3600 + minutes * 60 + seconds
+            }
+        } else if let plainMinutes = Double(normalized) {
+            if plainMinutes.isFinite && plainMinutes > 0 {
+                totalSeconds = plainMinutes * 60
+            }
+        } else if let shorthand = parseShorthandMinuteSecond(normalized) {
+            totalSeconds = shorthand
+        } else {
+            totalSeconds = parseUnitLabeledDuration(normalized)
+        }
+
+        guard let value = totalSeconds, value.isFinite else { return nil }
+        let rounded = value.rounded()
+        guard rounded >= minimumCheckInterval && rounded <= maximumCheckInterval else {
+            return nil
+        }
+        return rounded
+    }
+
+    static func formatInterval(_ seconds: TimeInterval) -> String {
+        let total = max(1, Int(seconds.rounded()))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+
+        var parts: [String] = []
+        if hours > 0 {
+            parts.append("\(hours) 小时")
+        }
+        if minutes > 0 {
+            if secs > 0 || hours > 0 {
+                parts.append("\(minutes) 分")
+            } else {
+                parts.append("\(minutes) 分钟")
+            }
+        }
+        if secs > 0 || parts.isEmpty {
+            parts.append("\(secs) 秒")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    private static func parseShorthandMinuteSecond(_ text: String) -> Double? {
+        let pattern = #"^(\d+)\s*(?:分钟|分|mins?|m)\s*(\d+)$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+              let minRange = Range(match.range(at: 1), in: text),
+              let secRange = Range(match.range(at: 2), in: text),
+              let mins = Double(text[minRange]),
+              let secs = Double(text[secRange]),
+              secs < 60 else {
+            return nil
+        }
+        return mins * 60 + secs
+    }
+
+    private static func parseUnitLabeledDuration(_ text: String) -> Double? {
+        let tokenPattern = #"(\d+(?:\.\d+)?)\s*(小时|时|hours?|hrs?|h|分钟|分|minutes?|mins?|m|秒钟|秒|seconds?|secs?|s)"#
+        guard let regex = try? NSRegularExpression(pattern: tokenPattern) else { return nil }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        let matches = regex.matches(in: text, range: nsRange)
+        guard !matches.isEmpty else { return nil }
+
+        // Ensure the entire input consists only of matched duration tokens and whitespace.
+        var consumed = ""
+        var sum: Double = 0
+        for match in matches {
+            guard let fullRange = Range(match.range(at: 0), in: text),
+                  let numRange = Range(match.range(at: 1), in: text),
+                  let unitRange = Range(match.range(at: 2), in: text),
+                  let number = Double(text[numRange]) else {
+                return nil
+            }
+            consumed += text[fullRange]
+            let unit = String(text[unitRange])
+            if ["小时", "时", "hour", "hours", "hr", "hrs", "h"].contains(unit) {
+                sum += number * 3600
+            } else if ["分钟", "分", "minute", "minutes", "min", "mins", "m"].contains(unit) {
+                sum += number * 60
+            } else {
+                sum += number
+            }
+        }
+        let strippedOriginal = text.components(separatedBy: .whitespaces).joined()
+        let strippedConsumed = consumed.components(separatedBy: .whitespaces).joined()
+        guard strippedOriginal == strippedConsumed else { return nil }
+        return sum
+    }
 
     private static let idleShellNames: Set<String> = [
         "login", "zsh", "-zsh", "bash", "-bash", "sh", "-sh",
@@ -381,9 +497,8 @@ enum TerminalHealthAnalyzer {
             || lower.contains("% context") {
             return true
         }
-        // Codex bottom status bar: e.g. "gpt-5 default · /path/to/workspace · branch"
-        // or wrapped continuation segment when the path wraps across two lines.
-        if lower.contains(" · /") || lower.contains(" · ~/") {
+        // Codex bottom status bar: e.g. "gpt-5 default · /path/to/workspace · branch" or "model · ~ · title"
+        if lower.contains(" · /") || lower.contains(" · ~") {
             return true
         }
         if lower == "permissions: yolo mode" {
@@ -469,6 +584,7 @@ enum TerminalHealthAnalyzer {
 final class TerminalWatchdogController: NSObject, ObservableObject {
     struct WindowMonitorState: Equatable {
         let windowID: Int
+        var checkInterval: TimeInterval
         var enabledAt: Date
         var lastProgressAt: Date
         var lastProgressDigest: String?
@@ -508,6 +624,7 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
     @Published private(set) var terminalWindows: [TerminalWindowSummary] = []
     @Published private(set) var monitoredWindowIDs: Set<Int> = []
     @Published private(set) var monitorStates: [Int: WindowMonitorState] = [:]
+    @Published private(set) var customIntervalsByWindowID: [Int: TimeInterval] = [:]
     @Published private(set) var inFlightWindowIDs: Set<Int> = []
 
     let checkInterval: TimeInterval
@@ -560,6 +677,33 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
         monitoredWindowIDs.contains(windowID)
     }
 
+    func effectiveCheckInterval(for windowID: Int) -> TimeInterval {
+        customIntervalsByWindowID[windowID] ?? monitorStates[windowID]?.checkInterval ?? checkInterval
+    }
+
+    func intervalTitle(for windowID: Int) -> String {
+        TerminalHealthAnalyzer.formatInterval(effectiveCheckInterval(for: windowID))
+    }
+
+    func setCheckInterval(_ interval: TimeInterval, for windowID: Int, enableMonitoring: Bool = true) {
+        let clamped = min(
+            TerminalHealthAnalyzer.maximumCheckInterval,
+            max(TerminalHealthAnalyzer.minimumCheckInterval, interval.rounded())
+        )
+        customIntervalsByWindowID[windowID] = clamped
+        if monitoredWindowIDs.contains(windowID), var state = monitorStates[windowID] {
+            let now = dependencies.now()
+            state.checkInterval = clamped
+            let anchor = state.lastCheckedAt ?? now
+            let candidate = anchor.addingTimeInterval(clamped)
+            state.nextCheckAt = candidate > now ? candidate : now.addingTimeInterval(clamped)
+            monitorStates[windowID] = state
+            rescheduleTickTimer()
+        } else if enableMonitoring {
+            setMonitoring(true, for: windowID)
+        }
+    }
+
     var monitoredCount: Int {
         monitoredWindowIDs.count
     }
@@ -604,7 +748,12 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
         guard monitoredWindowIDs.contains(windowID), let state = monitorStates[windowID] else {
             return nil
         }
-        return "每 4 分钟检查 · 下次 \(Self.formatHourMinute(state.nextCheckAt))"
+        let intervalText = TerminalHealthAnalyzer.formatInterval(state.checkInterval)
+        let hasSeconds = Int(state.checkInterval.rounded()) % 60 != 0
+        let nextTime = hasSeconds
+            ? Self.formatHourMinuteSecond(state.nextCheckAt)
+            : Self.formatHourMinute(state.nextCheckAt)
+        return "每 \(intervalText) · 下次 \(nextTime)"
     }
 
     func refreshWindowList() {
@@ -619,15 +768,17 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
         if enabled {
             guard !monitoredWindowIDs.contains(windowID) else { return }
             let now = dependencies.now()
+            let windowInterval = effectiveCheckInterval(for: windowID)
             bumpRevision(for: windowID)
             monitoredWindowIDs.insert(windowID)
             monitorStates[windowID] = WindowMonitorState(
                 windowID: windowID,
+                checkInterval: windowInterval,
                 enabledAt: now,
                 lastProgressAt: now,
                 lastProgressDigest: nil,
                 lastCheckedAt: nil,
-                nextCheckAt: now.addingTimeInterval(checkInterval),
+                nextCheckAt: now.addingTimeInterval(windowInterval),
                 statusText: "正在建立监控基线…"
             )
             dependencies.syncMonitoredBadges(monitoredWindowIDs)
@@ -666,7 +817,8 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
         }
         guard !inFlightWindowIDs.contains(windowID) else { return }
         let now = dependencies.now()
-        monitorStates[windowID]?.nextCheckAt = now.addingTimeInterval(checkInterval)
+        let windowInterval = effectiveCheckInterval(for: windowID)
+        monitorStates[windowID]?.nextCheckAt = now.addingTimeInterval(windowInterval)
         rescheduleTickTimer()
         let revision = currentRevision(for: windowID)
         Task { @MainActor in
@@ -699,7 +851,8 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
         for windowID in dueWindowIDs {
             guard monitoredWindowIDs.contains(windowID) else { continue }
             let scheduledBase = dependencies.now()
-            monitorStates[windowID]?.nextCheckAt = scheduledBase.addingTimeInterval(checkInterval)
+            let windowInterval = effectiveCheckInterval(for: windowID)
+            monitorStates[windowID]?.nextCheckAt = scheduledBase.addingTimeInterval(windowInterval)
             let revision = currentRevision(for: windowID)
             await runSingleWindowCheck(windowID: windowID, expectedRevision: revision, isInitialBaseline: false)
         }
@@ -717,8 +870,9 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
     }
 
     private func pruneClosedMonitoredWindows(liveSummaries: [TerminalWindowSummary]) {
-        guard !monitoredWindowIDs.isEmpty else { return }
         let liveIDs = Set(liveSummaries.map(\.windowID))
+        customIntervalsByWindowID = customIntervalsByWindowID.filter { liveIDs.contains($0.key) }
+        guard !monitoredWindowIDs.isEmpty else { return }
         let closed = monitoredWindowIDs.subtracting(liveIDs)
         guard !closed.isEmpty else { return }
         for id in closed {
@@ -794,8 +948,10 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
             )
         }
 
+        let windowInterval = effectiveCheckInterval(for: windowID)
+        state.checkInterval = windowInterval
         state.lastCheckedAt = checkTime
-        state.nextCheckAt = checkTime.addingTimeInterval(checkInterval)
+        state.nextCheckAt = checkTime.addingTimeInterval(windowInterval)
 
         switch verdict {
         case .idleShell:
@@ -826,7 +982,9 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
                   currentRevision(for: windowID) == expectedRevision,
                   var updated = monitorStates[windowID] else { return }
             let actionTime = dependencies.now()
-            updated.nextCheckAt = actionTime.addingTimeInterval(checkInterval)
+            let updatedInterval = effectiveCheckInterval(for: windowID)
+            updated.checkInterval = updatedInterval
+            updated.nextCheckAt = actionTime.addingTimeInterval(updatedInterval)
             if let sendError {
                 updated.statusText = "发送「重试」失败"
                 updated.lastActionDetail = "[\(Self.formatFullTimestamp(actionTime))] 发送「重试」失败：\(sendError)\n触发原因：\(reason)"
@@ -850,7 +1008,9 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
                   currentRevision(for: windowID) == expectedRevision,
                   var updated = monitorStates[windowID] else { return }
             let actionTime = dependencies.now()
-            updated.nextCheckAt = actionTime.addingTimeInterval(checkInterval)
+            let updatedInterval = effectiveCheckInterval(for: windowID)
+            updated.checkInterval = updatedInterval
+            updated.nextCheckAt = actionTime.addingTimeInterval(updatedInterval)
             let mins = max(20, Int((stalledSeconds / 60).rounded()))
             if let sendError {
                 updated.statusText = "发送「继续」失败"
@@ -941,8 +1101,10 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
                 state.lastActionDetail = "[\(Self.formatFullTimestamp(finishTime))] 手动发送「\(command.rawValue)」失败：\(sendError)"
             } else {
                 if command == .retry { state.retryCount += 1 } else { state.continueCount += 1 }
+                let updatedInterval = effectiveCheckInterval(for: windowID)
+                state.checkInterval = updatedInterval
                 state.lastProgressAt = finishTime
-                state.nextCheckAt = finishTime.addingTimeInterval(checkInterval)
+                state.nextCheckAt = finishTime.addingTimeInterval(updatedInterval)
                 if let post = dependencies.readWindow(windowID) {
                     state.lastProgressDigest = TerminalHealthAnalyzer.normalizedProgressText(from: post.contents)
                 }
@@ -1017,6 +1179,15 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
         formatter.calendar = .current
         formatter.timeZone = .current
         formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
+    }
+
+    static func formatHourMinuteSecond(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.calendar = .current
+        formatter.timeZone = .current
+        formatter.dateFormat = "HH:mm:ss"
         return formatter.string(from: date)
     }
 

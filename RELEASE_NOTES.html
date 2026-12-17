@@ -1,7 +1,18 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>RELEASE_NOTES - TermYes</title><style>
 body{max-width:960px;margin:40px auto;padding:0 24px;color:#202124;background:#fff;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:#075ab5}img{max-width:100%}pre{padding:16px;background:#f2f4f6;overflow:auto}code{font-size:.9em}table{border-collapse:collapse;width:100%;margin:20px 0}th,td{padding:8px 12px;border:1px solid #cdd2d8;text-align:left}h1,h2,h3{line-height:1.3}blockquote{margin-left:0;padding-left:20px;border-left:3px solid #adb5bd}@media print{body{max-width:none;margin:0;padding:0;font-size:11pt}pre{white-space:pre-wrap}a{color:inherit}h1,h2,h3{break-after:avoid}tr,img,pre{break-inside:avoid}}
-</style></head><body><h1>TermYes v1.6.49</h1>
+</style></head><body><h1>TermYes v1.6.50</h1>
+<h2>简体中文</h2>
+<ul>
+<li>新增单终端自定义秒级检测间隔（「终端监控 → 目标窗口 → 检测间隔」）：支持按窗口独立选择快捷预设（1 分钟、2 分钟、4 分钟、4 分 30 秒、5 分钟、10 分钟）或通过「自定义间隔…」自由输入任意秒级时长（支持 <code>4分30秒</code>、<code>4:30</code>、<code>4m30s</code>、<code>4.5</code>、<code>270s</code> 等多种格式，范围 10 秒 ～ 24 小时），确认后自动按该间隔对该窗口开启异常监控，并在含秒级间隔时精确到 <code>HH:mm:ss</code> 显示下次检测时间。</li>
+<li>优化 Codex 在主目录 <code>~</code> 下的底部状态栏剥离规则（识别 <code>· ~</code> 底栏标记），并新增自定义秒级间隔解析/调度与 <code>HTTP 502</code> 断流识别回归测试。</li>
+</ul>
+<h2>English</h2>
+<ul>
+<li>Add per-window custom second-granularity check intervals (<strong>Terminal Monitor → Window → Check Interval</strong>): choose quick presets (<code>1m</code>, <code>2m</code>, <code>4m</code>, <code>4m 30s</code>, <code>5m</code>, <code>10m</code>) or enter any duration between 10 seconds and 24 hours via <strong>Custom Interval…</strong> (<code>4分30秒</code>, <code>4:30</code>, <code>4m30s</code>, <code>4.5</code>, <code>270s</code>), automatically enabling monitoring on that terminal and displaying <code>HH:mm:ss</code> next-check timestamps for sub-minute intervals.</li>
+<li>Refine Codex home-directory (<code>~</code>) footer chrome stripping and add automated regressions for custom <code>4m 30s</code> (<code>270s</code>) scheduling, multi-format interval parsing, and <code>HTTP 502</code> stream-disconnect recovery.</li>
+</ul>
+<h1>TermYes v1.6.49</h1>
 <h2>简体中文</h2>
 <ul>
 <li>新增单终端 4 分钟异常监控与自动恢复（「终端监控」菜单）：支持按圆圈编号（<code>①</code>、<code>②</code>、<code>③</code>…）针对任意单个或多个系统 <code>Terminal.app</code> 窗口独立开启后台巡检，并在已开启监控的非焦点窗口右上角展示青蓝守护角标（焦点激活窗口展示绿底青蓝内环），窗口关闭后自动清理绑定状态。</li>

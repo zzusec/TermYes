@@ -1,3 +1,15 @@
+# TermYes v1.6.50
+
+## 简体中文
+
+- 新增单终端自定义秒级检测间隔（「终端监控 → 目标窗口 → 检测间隔」）：支持按窗口独立选择快捷预设（1 分钟、2 分钟、4 分钟、4 分 30 秒、5 分钟、10 分钟）或通过「自定义间隔…」自由输入任意秒级时长（支持 `4分30秒`、`4:30`、`4m30s`、`4.5`、`270s` 等多种格式，范围 10 秒 ～ 24 小时），确认后自动按该间隔对该窗口开启异常监控，并在含秒级间隔时精确到 `HH:mm:ss` 显示下次检测时间。
+- 优化 Codex 在主目录 `~` 下的底部状态栏剥离规则（识别 `· ~` 底栏标记），并新增自定义秒级间隔解析/调度与 `HTTP 502` 断流识别回归测试。
+
+## English
+
+- Add per-window custom second-granularity check intervals (**Terminal Monitor → Window → Check Interval**): choose quick presets (`1m`, `2m`, `4m`, `4m 30s`, `5m`, `10m`) or enter any duration between 10 seconds and 24 hours via **Custom Interval…** (`4分30秒`, `4:30`, `4m30s`, `4.5`, `270s`), automatically enabling monitoring on that terminal and displaying `HH:mm:ss` next-check timestamps for sub-minute intervals.
+- Refine Codex home-directory (`~`) footer chrome stripping and add automated regressions for custom `4m 30s` (`270s`) scheduling, multi-format interval parsing, and `HTTP 502` stream-disconnect recovery.
+
 # TermYes v1.6.49
 
 ## 简体中文

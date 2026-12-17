@@ -12,11 +12,37 @@ struct TerminalWatchdogTests {
     @MainActor
     static func main() async {
         testProcessClassification()
+        testIntervalParsingAndFormatting()
         testErrorDetectionAndFalsePositiveGuards()
         testDraftInputProtection()
         testTimerSpinnerNormalization()
         await testPerWindowWatchdogLifecycle()
-        print("Terminal watchdog tests passed (per-window isolation, 4m polling, SSE disconnect retry, 1.5s active-reconnect guard, historical-error isolation, 20m stall continue, two-step raw-TUI Enter submit, idle-shell & draft protection, closed-window cleanup).")
+        await testCustomPerWindowInterval270Seconds()
+        print("Terminal watchdog tests passed (per-window isolation, custom 4m30s intervals, SSE/502 disconnect retry, 1.5s active-reconnect guard, historical-error isolation, 20m stall continue, two-step raw-TUI Enter submit, idle-shell & draft protection, closed-window cleanup).")
+    }
+
+    static func testIntervalParsingAndFormatting() {
+        let valid270Inputs = [
+            "4分30秒", "4分钟30秒", "4 分 30 秒", "4分30",
+            "4:30", "4：30", "04:30",
+            "4m30s", "4m 30s", "4min 30sec", "4m30",
+            "4.5", "4.5m", "4.5分", "4.5分钟",
+            "270s", "270秒", "270 sec"
+        ]
+        for input in valid270Inputs {
+            expect(TerminalHealthAnalyzer.parseInterval(input) == 270,
+                   "Input '\(input)' must parse to 270 seconds, got \(String(describing: TerminalHealthAnalyzer.parseInterval(input)))")
+        }
+        expect(TerminalHealthAnalyzer.formatInterval(270) == "4 分 30 秒",
+               "270s must format as '4 分 30 秒', got \(TerminalHealthAnalyzer.formatInterval(270))")
+        expect(TerminalHealthAnalyzer.formatInterval(240) == "4 分钟",
+               "240s must format as '4 分钟', got \(TerminalHealthAnalyzer.formatInterval(240))")
+        expect(TerminalHealthAnalyzer.parseInterval("1:05:30") == 3930,
+               "1:05:30 must parse to 3930 seconds")
+        for invalid in ["", "0", "5s", "4:99", "abc", "-3", "25h"] {
+            expect(TerminalHealthAnalyzer.parseInterval(invalid) == nil,
+                   "Invalid interval '\(invalid)' must be rejected")
+        }
     }
 
     static func testProcessClassification() {
@@ -124,6 +150,20 @@ struct TerminalWatchdogTests {
         """
         expect(TerminalHealthAnalyzer.detectStoppedErrorReason(in: claudeOverloadScreen)?.contains("529") == true,
                "Claude 529 overloaded_error must be detected")
+
+        // 6. Codex HTTP 502 with home '~' footer bar.
+        let codex502HomeFooter = """
+        › 你好
+        ■ stream disconnected before completion: idle timeout waiting for SSE
+        › 工程师
+        › 重试
+        ■ stream disconnected before completion: TMT: failed (HTTP 502)
+        › Ask Codex to do anything
+          tmt/gpt-6.1-sol xhigh · ~ · 你好
+          ← for agents · ? for shortcuts
+        """
+        expect(TerminalHealthAnalyzer.detectStoppedErrorReason(in: codex502HomeFooter)?.contains("HTTP 502") == true,
+               "Must detect latest HTTP 502 stream disconnect above '~' status footer")
     }
 
     static func testDraftInputProtection() {
@@ -337,5 +377,64 @@ struct TerminalWatchdogTests {
 
         controller.disableAllMonitoring()
         expect(controller.monitoredCount == 0 && syncedBadges.isEmpty, "disableAllMonitoring must clear all monitored windows and badges")
+    }
+
+    @MainActor
+    static func testCustomPerWindowInterval270Seconds() async {
+        var now = Date(timeIntervalSince1970: 1_800_100_000)
+        let win3 = TerminalWindowSummary(
+            windowID: 10998,
+            badgeNumber: 3,
+            badgeLabel: "③",
+            windowName: "codex",
+            isBusy: true,
+            processes: ["login", "-zsh", "codex"]
+        )
+        var currentScreen = "› 任务开始\n• 正在运行阶段 1\n› Ask Codex to do anything"
+        var sentInputs: [String] = []
+
+        let controller = TerminalWatchdogController(
+            dependencies: .init(
+                listWindows: { [win3] },
+                readWindow: { id in
+                    TerminalTabObservation(
+                        windowID: id,
+                        windowName: "codex",
+                        isBusy: true,
+                        processes: ["login", "-zsh", "codex"],
+                        contents: currentScreen
+                    )
+                },
+                sendInput: { _, text in
+                    sentInputs.append(text)
+                    return nil
+                },
+                syncMonitoredBadges: { _ in },
+                now: { now },
+                sleep: { _ in }
+            )
+        )
+        controller.refreshWindowList()
+
+        // Configure window ③ with custom interval 4m30s (270s) -> automatically enables monitoring.
+        controller.setCheckInterval(270, for: 10998, enableMonitoring: true)
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        expect(controller.isMonitoring(10998), "setCheckInterval(..., enableMonitoring: true) must enable window ③")
+        expect(controller.effectiveCheckInterval(for: 10998) == 270, "Window ③ interval must be 270s")
+        expect(controller.intervalTitle(for: 10998) == "4 分 30 秒", "Interval title must render '4 分 30 秒'")
+        expect(controller.windowScheduleDescription(for: 10998)?.contains("每 4 分 30 秒") == true,
+               "Schedule line must display 4m30s cadence")
+
+        // Suppose an HTTP 502 disconnect occurs; at +240s (4m00s), the 4m30s timer must NOT fire yet.
+        currentScreen = "› 任务开始\n■ stream disconnected before completion: TMT: failed (HTTP 502)\n› Ask Codex to do anything"
+        now = now.addingTimeInterval(240)
+        await controller.evaluateDueChecks()
+        expect(sentInputs.isEmpty, "4m30s schedule must NOT trigger early at 4m00s")
+
+        // At +30s more (total 270s = 4m30s), the check MUST fire and send '重试' + ''.
+        now = now.addingTimeInterval(30)
+        await controller.evaluateDueChecks()
+        expect(sentInputs == ["重试", ""], "4m30s schedule must trigger at 270s and submit '重试' + Enter: got \(sentInputs)")
     }
 }

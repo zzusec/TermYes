@@ -76,12 +76,13 @@ struct MenuPresentationTests {
         let watchdogMenu = root.items.first { $0.title.hasPrefix("终端监控") }?.submenu
         let moreTerminalsMenu = watchdogMenu?.items.first { $0.title == "更多终端" }?.submenu
         let singleTerminalMenu = watchdogMenu?.items.first { $0.title.hasPrefix("①") }?.submenu
+        let intervalSubmenu = singleTerminalMenu?.items.first { $0.title.hasPrefix("检测间隔") }?.submenu
         let guardMenu = root.items.first { $0.title == "命令守卫" }?.submenu
         let moreMenu = guardMenu?.items.first { $0.title == "更多 Agent" }?.submenu
         let updateMenu = guardMenu?.items.first { $0.title == "更新" }?.submenu
         let agentMenu = guardMenu?.items.first { $0.title.hasPrefix("Claude Code") }?.submenu
         expect(guardMenu != nil && moreMenu != nil && updateMenu != nil && agentMenu != nil, "Production menus must include nested Command Guard entries")
-        expect(watchdogMenu != nil && moreTerminalsMenu != nil && singleTerminalMenu != nil, "Production menus must include paginated Terminal Watchdog entries")
+        expect(watchdogMenu != nil && moreTerminalsMenu != nil && singleTerminalMenu != nil && intervalSubmenu != nil, "Production menus must include paginated Terminal Watchdog and interval entries")
         expect(guardMenu?.items.contains { $0.title.contains("状态详情") } != true, "Command Guard must not expose 状态详情")
         expect(moreMenu?.items.contains { $0.title.contains("zcode") } == true, "The 7th Agent must move into 更多 Agent")
         expect(!(guardMenu?.items.contains { $0.title.contains("zcode") } ?? true), "Command Guard must not list more than six Agents")
@@ -90,6 +91,7 @@ struct MenuPresentationTests {
             ("终端监控", watchdogMenu!),
             ("更多终端", moreTerminalsMenu!),
             ("单个终端", singleTerminalMenu!),
+            ("检测间隔", intervalSubmenu!),
             ("命令守卫", guardMenu!),
             ("更多 Agent", moreMenu!),
             ("更新", updateMenu!),
@@ -160,9 +162,18 @@ struct MenuPresentationTests {
             let item = NSMenuItem(title: MenuPresentation.title(title), action: nil, keyEquivalent: "")
             item.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)
             let submenu = NSMenu()
-            submenu.addItem(withTitle: "启用 4 分钟监控", action: nil, keyEquivalent: "")
+            submenu.addItem(withTitle: MenuPresentation.title("启用监控（每 4 分 30 秒）"), action: nil, keyEquivalent: "")
+            let intervalItem = NSMenuItem(title: MenuPresentation.title("检测间隔：4 分 30 秒"), action: nil, keyEquivalent: "")
+            let intervalMenu = NSMenu()
+            for preset in ["1 分钟", "2 分钟", "4 分钟", "4 分 30 秒", "5 分钟", "10 分钟"] {
+                intervalMenu.addItem(withTitle: preset, action: nil, keyEquivalent: "")
+            }
+            intervalMenu.addItem(.separator())
+            intervalMenu.addItem(withTitle: "自定义间隔…", action: nil, keyEquivalent: "")
+            intervalItem.submenu = intervalMenu
+            submenu.addItem(intervalItem)
             submenu.addItem(withTitle: MenuPresentation.title("19:20 报错已发「重试」"), action: nil, keyEquivalent: "")
-            submenu.addItem(withTitle: MenuPresentation.title("每 4 分钟检查 · 下次 19:24"), action: nil, keyEquivalent: "")
+            submenu.addItem(withTitle: MenuPresentation.title("每 4 分 30 秒 · 下次 19:24:30"), action: nil, keyEquivalent: "")
             submenu.addItem(.separator())
             submenu.addItem(withTitle: "立即检查", action: nil, keyEquivalent: "")
             submenu.addItem(withTitle: "发送「重试」", action: nil, keyEquivalent: "")
