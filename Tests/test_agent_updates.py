@@ -28,6 +28,12 @@ class AgentUpdateTests(unittest.TestCase):
         self.env_patch = patch.dict(os.environ, {"HOME": str(self.home)})
         self.env_patch.start()
         self.addCleanup(self.env_patch.stop)
+        directories = patch.object(updates.permission_modes, "_search_dirs", return_value=[self.home / "npm/bin"])
+        directories.start()
+        self.addCleanup(directories.stop)
+        offline = patch.object(updates, "fetch_text", return_value='{"agents":[]}')
+        offline.start()
+        self.addCleanup(offline.stop)
 
     def npm_fixture(self, client="codex", name="@openai/codex", prefix=None):
         prefix = prefix or self.home / "npm"
@@ -88,6 +94,7 @@ class AgentUpdateTests(unittest.TestCase):
             client = sys.argv[2]
             updates.permission_modes._search_dirs = lambda _: [home / "npm/bin"]
             updates.permission_modes.is_detected = lambda _, value: value == client
+            updates.fetch_text = lambda _: '{"agents":[]}'
             updates.latest_version = lambda value, install, current: ("2.0.0", updates.version_source(value, install, current))
             updates.update_plugins = lambda _: []
             print(json.dumps(updates.build_report()))
@@ -378,18 +385,112 @@ class AgentUpdateTests(unittest.TestCase):
         plugins.assert_not_called()
         json.dumps(report)
 
+    def test_new_agent_uses_registry_latest_without_running_or_installing_it(self):
+        name = "@example/new-tool"
+        _, binary, entry = self.npm_fixture("nova-tool", name)
+        binary.with_name("package.json").write_text(json.dumps({
+            "name": name, "version": "1.0.0", "bin": {"nova-tool": "cli.js", "alias": "cli.js"}
+        }))
+        entry.with_name("alias").symlink_to(binary)
+        catalog = {"agents": [{"distribution": {"npx": {"package": name + "@1.0.0"}}}]}
+        source = updates.REGISTRY + "/@example%2fnew-tool/latest"
+        responses = {updates.agent_discovery.ACP_REGISTRY: catalog, source: {"name": name, "version": "1.2.0"}}
+        with patch.object(updates, "fetch_text", side_effect=lambda url: json.dumps(responses[url])), \
+                patch.object(updates.permission_modes, "is_detected", return_value=False), \
+                patch.object(updates, "run") as run, patch.object(updates, "apply_update") as install, \
+                patch.object(updates, "update_plugins") as plugins:
+            report = updates.build_report()
+        item, = report["items"]
+        self.assertEqual((item["client"], item["source"], item["sourceLabel"]), ("nova-tool", source, "npm"))
+        self.assertEqual((item["currentVersion"], item["latestVersion"], item["status"]),
+                         ("1.0.0", "1.2.0", "updateAvailable"))
+        self.assertIn("已检查 1 个 Agent", report["message"])
+        run.assert_not_called()
+        install.assert_not_called()
+        plugins.assert_not_called()
+
+    def test_local_discovery_filters_non_agents_stale_links_and_known_packages_offline(self):
+        for command, name in (("tester", "tester"), ("builder", "builder"), ("missing", "missing"),
+                              ("internal", "internal"), ("other", "other"), ("alias", "@openai/codex")):
+            _, binary, entry = self.npm_fixture(command, name)
+            data = {"name": name, "version": "2.0.0", "bin": "cli.js", "description": "Terminal coding agent"}
+            if name == "builder":
+                data["description"] = "Install plugins for coding agents"
+            if name == "missing":
+                entry.unlink()
+            if name == "internal":
+                data["private"] = True
+            if name == "other":
+                data["name"] = "other/../../path"
+            if command == "alias":
+                data["bin"] = {"alias": "cli.js"}
+            binary.with_name("package.json").write_text(json.dumps(data))
+        with patch.object(updates, "fetch_text", side_effect=OSError("offline")):
+            agent, = updates.discover_agents(["codex"])
+            item = updates.check_discovered(agent)
+        self.assertEqual((item["client"], item["currentVersion"], item["status"]), ("tester", "2.0.0", "failed"))
+        self.assertEqual(item["source"], updates.REGISTRY + "/tester/latest")
+        self.assertFalse(item["ok"])
+
+    def test_homebrew_and_uv_installations_validate_upstream_identity(self):
+        directory = self.home / "npm/bin"
+        directory.mkdir(parents=True)
+        keg = directory.parent / "Cellar/writer/2.1.0"
+        (keg / ".brew").mkdir(parents=True)
+        (keg / ".brew/writer.rb").write_text('  desc "AI coding assistant"\n')
+        (keg / "INSTALL_RECEIPT.json").write_text(json.dumps({
+            "source": {"tap": "homebrew/core", "spec": "stable", "versions": {"stable": "2.1.0"}}
+        }))
+        venv = self.home / ".local/share/uv/tools/test-agent"
+        info = venv / "lib/python3.12/site-packages/test_agent-1.1.0.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text("Name: Test_Agent\nVersion: 1.1.0\nSummary: AI agent\n")
+        (info / "entry_points.txt").write_text("[console_scripts]\nhelper = test_agent:main\n")
+        for root, entry in ((keg, directory / "writer"), (venv, self.home / ".local/bin/helper")):
+            executable = root / "bin" / entry.name
+            executable.parent.mkdir()
+            executable.touch(mode=0o755)
+            entry.parent.mkdir(exist_ok=True)
+            entry.symlink_to(executable)
+        brew, python = updates.discover_agents([])
+        responses = {
+            "https://formulae.brew.sh/api/formula/writer.json": {
+                "name": "writer", "tap": "homebrew/core", "versions": {"stable": "2.1.0"}},
+            "https://pypi.org/pypi/test-agent/json": {"info": {"name": "test.agent", "version": "1.0.0"}}
+        }
+        with patch.object(updates, "fetch_text", side_effect=lambda url: json.dumps(responses[url])):
+            self.assertEqual(updates.check_discovered(brew)["status"], "upToDate")
+            self.assertEqual(updates.check_discovered(python)["status"], "ahead")
+        with patch.object(updates, "fetch_text", return_value='{"name":"wrong","info":{"name":"wrong"}}'):
+            for agent in (brew, python):
+                result = updates.check_discovered(agent)
+                self.assertEqual(result["status"], "failed")
+                self.assertIn("身份不匹配", result["detail"])
+
     def test_npm_installation_follows_simple_launcher_and_same_prefix(self):
         prefix, binary, entry = self.npm_fixture()
         launcher = self.home / "codex"
         launcher.write_text('#!/bin/sh\n# personal launcher\nexec "' + str(entry) + '" "$@"\n')
         installation = updates.npm_installation("codex", [str(launcher)])
-        self.assertEqual(installation, {"name": "@openai/codex", "prefix": prefix})
+        self.assertEqual(installation, {"name": "@openai/codex", "prefix": prefix, "version": "1.0.0"})
         command, error = updates.update_command("codex", [str(launcher)], installation, "1.1.0")
         self.assertEqual(error, "")
         self.assertEqual(command[:6], [str(prefix / "bin/npm"), "install", "--global", "--prefix", str(prefix), "--registry"])
         self.assertEqual(command[-1], "@openai/codex@1.1.0")
         self.assertNotIn("--force", command)
         self.assertEqual(binary.read_text(), "#!/usr/bin/env node\n")
+
+    def test_broken_cli_keeps_receipt_and_latest_without_scheduling_an_install(self):
+        self.npm_fixture()
+        release = json.dumps({"name": "@openai/codex", "version": "1.5.0"})
+        with patch.object(updates, "run", return_value=(False, "missing dependency")), \
+                patch.object(updates, "fetch_text", return_value=release), \
+                patch.object(updates, "update_command") as plan:
+            result = updates.check_client("codex")
+        self.assertEqual((result["currentVersion"], result["latestVersion"]), ("1.0.0", "1.5.0"))
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("missing dependency", result["detail"])
+        plan.assert_not_called()
 
     def test_unknown_package_is_not_given_a_trusted_npm_update(self):
         _, _, entry = self.npm_fixture(name="@untrusted/codex")

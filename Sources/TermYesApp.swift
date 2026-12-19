@@ -56,8 +56,9 @@ struct TermYesApp: App {
         return "版本 v\(version)"
     }
 
-    private func showIssue(_ title: String, detail: String) {
+    private func showIssue(_ title: String, detail: String, style: NSAlert.Style = .warning) {
         let alert = MenuPresentation.detailsAlert(title: title, detail: detail)
+        alert.alertStyle = style
         NSApplication.shared.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertSecondButtonReturn {
             NSPasteboard.general.clearContents()
@@ -214,18 +215,41 @@ struct TermYesApp: App {
 
     // Type erasure permits another native submenu without growing the opaque
     // SwiftUI return type recursively. Every level keeps at most six Agents.
-    private func agentMenuEntries(_ clients: [AgentGuardClient]) -> AnyView {
+    private func agentMenuEntries<Client: Identifiable, Content: View>(
+        _ clients: [Client], content: @escaping (Client) -> Content
+    ) -> AnyView {
         let page = MenuPresentation.page(clients)
         return AnyView(Group {
-            ForEach(page.visible) { client in
-                agentMenu(client)
-            }
+            ForEach(page.visible, content: content)
             if !page.remaining.isEmpty {
                 Menu("更多 Agent") {
-                    agentMenuEntries(page.remaining)
+                    agentMenuEntries(page.remaining, content: content)
                 }
             }
         })
+    }
+
+    private var versionMenu: some View {
+        let items = agentAutoUpdate.cliItems.sorted {
+            $0.status != "upToDate" && $1.status == "upToDate"
+        }
+        return Menu("Agent 版本（\(items.count)）") {
+            Button(agentAutoUpdate.isRunning ? "检测中…" : "重新扫描版本") {
+                agentAutoUpdate.scanVersions()
+            }
+            .disabled(agentAutoUpdate.isRunning)
+            if items.isEmpty {
+                Text(MenuPresentation.title(agentAutoUpdate.message))
+            } else {
+                Text("上次检测 \(agentAutoUpdate.lastRunDescription)")
+                Divider()
+                agentMenuEntries(items) { item in
+                    Button(MenuPresentation.title(item.versionTitle)) {
+                        showIssue(item.client + " · 版本对比", detail: item.diagnosticDetails, style: .informational)
+                    }
+                }
+            }
+        }
     }
 
     private func watchdogIntervalMenu(for summary: TerminalWindowSummary) -> some View {
@@ -369,6 +393,7 @@ struct TermYesApp: App {
                     watchdogMenuEntries(watchdog.terminalWindows)
                 }
             }
+            versionMenu
             Menu("命令守卫") {
                 if agentGuard.lastCheckFailed {
                     Button("守卫检测失败 · 查看原因…") {
@@ -390,7 +415,7 @@ struct TermYesApp: App {
                 Button("刷新状态") { agentGuard.refresh() }
                     .disabled(agentGuard.isWorking)
                 Divider()
-                agentMenuEntries(orderedDetectedAgents)
+                agentMenuEntries(orderedDetectedAgents, content: agentMenu)
                 Divider()
                 Menu("更新") {
                     Text(MenuPresentation.title("危险清单 v\(agentGuard.clients.first?.policyVersion ?? 0)\(agentGuard.clients.first?.policyError == true ? " · 异常" : "")"))

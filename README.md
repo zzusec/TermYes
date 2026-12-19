@@ -27,7 +27,7 @@ TermYes brings **Termosaic's terminal canvas** and **bypass-yes's command guards
 - **One place for Agent safety.** Detect and repair YOLO-equivalent modes when TermYes starts, automatically live-verify Agents that are not yet passing, install/update guards from the menu, and keep dangerous shell commands blocked even when the client itself will not ask.
 - **Best-effort checks before launch.** New zsh terminals install a lightweight agent launcher that checks guard configuration and YOLO mode before starting the selected client; failures produce warnings but do not block automatic-execution mode. Installed guard files do not prove that the client has loaded and trusted its hooks.
 - **In-app updates.** Check the public GitHub Release redirect without using the anonymous API quota, then download versioned images, verify checksums and application signatures, and replace and relaunch with a backup for recovery.
-- **Agent versions and automatic upgrades.** The Agent Updates menu lists each installed version, upstream version, result, and source. Checks run at startup and every 30 minutes; newer versions upgrade through the existing installation channel. Third-party distributions are explicitly labeled, and unknown/unsupported/failed checks never claim to be current.
+- **Agent versions and automatic upgrades.** Open Agent Versions to see local and upstream versions, or rescan to check without installing updates. At startup and every 30 minutes, TermYes uses the ACP registry and local metadata to discover Agents installed through global npm, Bun, Homebrew core formulae, uv and pipx. Discovered tools get read-only checks. Supported clients can upgrade through their existing channels.
 - **Temporarily pause one Agent's review.** Open Command Guard and select an Agent to pause review for 15 minutes or one hour, or resume early. YOLO mode stays enabled. Dangerous commands are not blocked during the pause; expiry restores review even when TermYes is closed.
 - **Launch at login.** An opt-in main-menu toggle uses macOS login items, with a System Settings action when approval is required; no custom launch script is installed.
 
@@ -35,7 +35,7 @@ TermYes brings **Termosaic's terminal canvas** and **bypass-yes's command guards
 
 Requires **macOS 13+**, on Apple Silicon or Intel.
 
-1. Download the latest published version from [GitHub Releases](https://github.com/zzusec/TermYes/releases/latest). The v1.6.52 build artifact is at `dist/TermYes-v1.6.52-macOS.dmg`.
+1. Download the latest published version from [GitHub Releases](https://github.com/zzusec/TermYes/releases/latest). The v1.6.53 build artifact is at `dist/TermYes-v1.6.53-macOS.dmg`.
 2. Open it and drag **TermYes.app** to **Applications**.
 3. Launch TermYes and allow it to control Terminal when requested:
    **System Settings → Privacy & Security → Automation → TermYes → Terminal**.
@@ -50,7 +50,7 @@ Window management needs no Python or Node.js. The **optional guard module** need
 The GitHub repository is now **`zzusec/TermYes`**. Existing Termosaic links redirect to the renamed repository, while bundle identity and compatibility image names remain stable.
 
 - The bundle identifier, saved preferences, guard runtime directories, and restore records retain their existing identifiers. The rename does not intentionally reset them; macOS may still request automation permission again.
-- v1.6.52 includes a **`Termosaic-v1.6.52-macOS.dmg` compatibility image** for older updaters. Both images contain the same signed TermYes app and are uploaded together when the release is published.
+- v1.6.53 includes a **`Termosaic-v1.6.53-macOS.dmg` compatibility image** for older updaters. Both images contain the same signed TermYes app and are uploaded together when the release is published.
 - An automatic upgrade can keep the installed folder named `Termosaic.app` while the app displays **TermYes**. Do not run the old and new copies simultaneously.
 - Guard installation does not delete the old bypass-yes checkout. Newly installed runtime files no longer depend on that checkout.
 

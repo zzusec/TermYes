@@ -1,7 +1,18 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>RELEASE_NOTES - TermYes</title><style>
 body{max-width:960px;margin:40px auto;padding:0 24px;color:#202124;background:#fff;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:#075ab5}img{max-width:100%}pre{padding:16px;background:#f2f4f6;overflow:auto}code{font-size:.9em}table{border-collapse:collapse;width:100%;margin:20px 0}th,td{padding:8px 12px;border:1px solid #cdd2d8;text-align:left}h1,h2,h3{line-height:1.3}blockquote{margin-left:0;padding-left:20px;border-left:3px solid #adb5bd}@media print{body{max-width:none;margin:0;padding:0;font-size:11pt}pre{white-space:pre-wrap}a{color:inherit}h1,h2,h3{break-after:avoid}tr,img,pre{break-inside:avoid}}
-</style></head><body><h1>TermYes v1.6.52</h1>
+</style></head><body><h1>TermYes v1.6.53</h1>
+<h2>简体中文</h2>
+<ul>
+<li>新增「Agent 版本」菜单，可自动发现守卫适配列表之外的 Agent，查看本机与发行源版本，并手动重新扫描。</li>
+<li>新发现的 Agent 只做版本比对。若已适配的 npm 客户端启动失败，菜单会保留安装记录中的版本和失败原因。</li>
+</ul>
+<h2>English</h2>
+<ul>
+<li>The new Agent Versions menu discovers installed Agents beyond the guard adapters, compares local and upstream versions, and lets you rescan on demand.</li>
+<li>Newly discovered Agents receive read-only checks. If a supported npm CLI fails to start, its installed package version and the error remain visible.</li>
+</ul>
+<h1>TermYes v1.6.52</h1>
 <h2>简体中文</h2>
 <ul>
 <li>主程序和更新助手在本机构建时沿用已有的签名身份，减少升级后 macOS 反复请求权限的情况。首次从临时签名迁移时，系统可能再次请求授权。使用证书签名后，应用会在自动安装前核对新版的签名身份。</li>

@@ -1,3 +1,15 @@
+# TermYes v1.6.53
+
+## 简体中文
+
+- 新增「Agent 版本」菜单，可自动发现守卫适配列表之外的 Agent，查看本机与发行源版本，并手动重新扫描。
+- 新发现的 Agent 只做版本比对。若已适配的 npm 客户端启动失败，菜单会保留安装记录中的版本和失败原因。
+
+## English
+
+- The new Agent Versions menu discovers installed Agents beyond the guard adapters, compares local and upstream versions, and lets you rescan on demand.
+- Newly discovered Agents receive read-only checks. If a supported npm CLI fails to start, its installed package version and the error remain visible.
+
 # TermYes v1.6.52
 
 ## 简体中文

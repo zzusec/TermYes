@@ -17,12 +17,13 @@ import sys
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agent_discovery  # noqa: E402
 import permission_modes  # noqa: E402
 
 HOME = Path.home()
 TIMEOUT = 900
-REGISTRY = "https://registry.npmjs.org"
-# Package identities are fixed, not taken from remote metadata or CLI output.
+REGISTRY = agent_discovery.NPM_REGISTRY
+# Only these package identities can enter the automatic installer.
 NPM_PACKAGES = {
     "claude": ("@anthropic-ai/claude-code",),
     "codex": ("@openai/codex",),
@@ -167,15 +168,17 @@ def npm_installation(client, cli):
         if not package_json.is_file():
             continue
         try:
-            package = json.loads(package_json.read_text())
-        except (OSError, ValueError):
+            package = json.loads(agent_discovery.read_metadata(package_json))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(package, dict):
             continue
         name = package.get("name")
         if name not in NPM_PACKAGES.get(client, ()):
             continue
         modules = root.parent.parent if name.startswith("@") else root.parent
         if modules.name == "node_modules" and modules.parent.name == "lib":
-            return {"name": name, "prefix": modules.parent.parent}
+            return {"name": name, "prefix": modules.parent.parent, "version": package.get("version")}
     return None
 
 
@@ -255,33 +258,102 @@ def update_command(client, cli, installation, latest):
     return cli + NATIVE_UPDATE[client] + ([latest] if client == "opencode" else []), ""
 
 
-def check_client(client, check_only=False):
-    item = {"client": client, "target": "CLI", "command": "", "ok": False,
+def cli_result(client):
+    return {"client": client, "target": "CLI", "command": "", "ok": False,
             "changed": False, "detail": "", "currentVersion": "", "latestVersion": "",
             "status": "failed", "source": ""}
+
+
+def compare_versions(item, latest):
+    current_key, latest_key = version_key(item["currentVersion"]), version_key(latest)
+    item.update(ok=True, latestVersion=latest)
+    if current_key == latest_key:
+        item.update(status="upToDate", detail="当前版本与发行源一致")
+    elif current_key > latest_key:
+        item.update(status="ahead", detail="本机版本高于该发行源；保留本机版本，不自动降级")
+    else:
+        item.update(status="updateAvailable", detail="发现新版本（仅检查，未安装）")
+
+
+def check_discovered(agent):
+    item = cli_result(agent.client)
+    item.update(currentVersion=agent.version, sourceLabel=agent.channel)
+    name = agent.package
+    try:
+        if agent.channel == "npm":
+            installation = {"name": name}
+            item["source"] = version_source(agent.client, installation)
+            latest, _ = latest_version(agent.client, installation)
+        elif agent.channel == "PyPI":
+            item["source"] = "https://pypi.org/pypi/" + name + "/json"
+            info = json.loads(fetch_text(item["source"]))["info"]
+            if agent_discovery.pypi_name(info["name"]) != name:
+                raise ValueError("PyPI 发行包身份不匹配")
+            latest = info["version"]
+        elif agent.channel == "Homebrew":
+            item["source"] = "https://formulae.brew.sh/api/formula/" + name + ".json"
+            formula = json.loads(fetch_text(item["source"]))
+            if formula["name"] != name or formula["tap"] != "homebrew/core":
+                raise ValueError("Homebrew 发行包身份不匹配")
+            latest = formula["versions"]["stable"]
+        else:
+            raise ValueError("未知发行渠道")
+        compare_versions(item, latest)
+    except Exception as error:
+        item.update(detail=str(error)[-600:])
+    return item
+
+
+def discover_agents(detected):
+    packages = agent_discovery.acp_packages(fetch_text)
+    seen = set(detected)
+    for client in detected:
+        seen.update(permission_modes.COMMANDS[client])
+        seen.update(NPM_PACKAGES.get(client, ()))
+    for agent in agent_discovery.installed_agents(HOME, permission_modes._search_dirs(HOME), packages):
+        if agent.client in seen or agent.package in seen:
+            continue
+        if not isinstance(agent.version, str) or not re.fullmatch(r"[a-zA-Z0-9.+_-]{1,128}", agent.version):
+            continue
+        seen.update((agent.client, agent.package))
+        yield agent
+
+
+def check_client(client, check_only=False):
+    item = cli_result(client)
     try:
         cli = cli_command(client)
         if not cli:
             item.update(status="unsupported", detail="仅检测到桌面应用，没有可检查的 CLI；请用应用自身的升级入口")
             return item
         item["command"] = shlex.join(cli + ["--version"])
-        item["currentVersion"] = current_version(cli)
         installation = npm_installation(client, cli)
         if installation and installation["name"] == "zcode-app-cli":
             item["sourceLabel"] = "当前发行（第三方）"
+        cli_error = None
+        try:
+            item["currentVersion"] = current_version(cli)
+        except ValueError as error:
+            # A broken CLI can still have a readable install receipt. Keep it failed
+            # so neither the updater nor plugin commands run on this installation.
+            version = installation and installation.get("version")
+            if not isinstance(version, str) or not re.fullmatch(VERSION, version):
+                raise
+            item["currentVersion"] = version
+            cli_error = "本机版本来自 npm 安装记录，CLI 检查失败：" + str(error)[-600:]
         # Keep the authoritative URL visible even if its request fails.
         item["source"] = version_source(client, installation, item["currentVersion"])
         latest, source = latest_version(client, installation, item["currentVersion"])
-        item.update(latestVersion=latest, source=source)
+        item["source"] = source
+        if cli_error:
+            item.update(latestVersion=latest, detail=cli_error)
+            return item
         if not latest:
             item.update(status="unsupported", detail="尚未核实此安装方式的官方版本来源，未将它标为最新")
             return item
-        current_key, latest_key = version_key(item["currentVersion"]), version_key(latest)
-        if current_key >= latest_key:
-            item.update(ok=True, status="upToDate" if current_key == latest_key else "ahead",
-                        detail="当前版本与发行源一致" if current_key == latest_key else "本机版本高于该发行源；保留本机版本，不自动降级")
+        compare_versions(item, latest)
+        if item["status"] != "updateAvailable":
             return item
-        item.update(ok=True, status="updateAvailable", detail="发现新版本" + ("（仅检查，未安装）" if check_only else ""))
         args, reason = update_command(client, cli, installation, latest)
         if not args:
             item.update(detail="发现新版本；" + reason)
@@ -418,7 +490,9 @@ def _update_plugins(client, lock_fd):
 def build_report(check_only=False):
     detected = [client for client in sorted(permission_modes.COMMANDS) if permission_modes.is_detected(HOME, client)]
     with ThreadPoolExecutor(max_workers=3) as pool:
-        cli_items = list(pool.map(lambda client: check_client(client, True), detected))
+        checks = pool.map(lambda client: check_client(client, True), detected)
+        discovered = list(pool.map(check_discovered, discover_agents(detected)))
+        cli_items = list(checks)
     items = []
     for item in cli_items:
         items.append(item)
@@ -431,10 +505,13 @@ def build_report(check_only=False):
                 except Exception as error:
                     items.append({"client": item["client"], "target": "plugins", "command": "",
                                   "ok": False, "changed": False, "detail": str(error)[-500:]})
+    # Metadata alone never authorizes a CLI invocation, plugin operation or install.
+    items.extend(discovered)
     updated = sum(item["changed"] for item in items)
     available = sum(item.get("status") == "updateAvailable" for item in items)
     failed = sum(not item["ok"] for item in items)
-    return {"items": items, "message": "已检查 {} 个 Agent：已更新 {} 项，待更新 {} 项，失败或暂不支持 {} 项".format(len(detected), updated, available, failed)}
+    count = len(detected) + len(discovered)
+    return {"items": items, "message": "已检查 {} 个 Agent：已更新 {} 项，待更新 {} 项，失败或暂不支持 {} 项".format(count, updated, available, failed)}
 
 
 def main():

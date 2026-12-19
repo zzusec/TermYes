@@ -21,7 +21,7 @@ struct AgentAutoUpdateReport: Decodable {
             switch status {
             case "upToDate": return "已是最新"
             case "updated": return "已自动升级"
-            case "updateAvailable": return "有官方更新"
+            case "updateAvailable": return sourceLabel == nil ? "有官方更新" : "有新版本"
             case "ahead": return "本机版本高于稳定版"
             case "unsupported": return "暂不支持自动升级"
             case "failed": return "检查或升级失败"
@@ -33,8 +33,20 @@ struct AgentAutoUpdateReport: Decodable {
             let latest = latestVersion.flatMap { $0.isEmpty ? nil : $0 } ?? "未知"
             return "本机 \(current) / \(sourceLabel ?? "官方") \(latest)"
         }
+        var versionTitle: String {
+            if status == "updateAvailable", let currentVersion, let latestVersion {
+                return "\(client) · \(currentVersion) → \(latestVersion)"
+            }
+            if status == "upToDate", let currentVersion {
+                return "\(client) · \(currentVersion) 一致"
+            }
+            if status == "unsupported" { return "\(client) · 版本待确认" }
+            return "\(client) · \(stateDescription)"
+        }
         var diagnosticDetails: String {
-            "\(client) · \(target)：\(stateDescription)\n\(versionDescription)\n来源：\(source ?? "未确认")\n$ \(command)\n\(detail)"
+            let origin = source.flatMap { $0.isEmpty ? nil : $0 } ?? "未确认"
+            let invocation = command.isEmpty ? "" : "\n$ \(command)"
+            return "\(client) · \(target)：\(stateDescription)\n\(versionDescription)\n来源：\(origin)\(invocation)\n\(detail)"
         }
     }
     let items: [Item]
@@ -63,20 +75,21 @@ final class AgentAutoUpdateController: ObservableObject {
 
     func stop() { timer?.invalidate(); timer = nil }
     func runNow() { run() }
+    func scanVersions() { run(checkOnly: true) }
 
     @objc private func scheduledCheck() { run() }
 
-    private func run() {
+    private func run(checkOnly: Bool = false) {
         guard !isRunning else { return }
         guard let script = Bundle.main.url(forResource: "agent_updates", withExtension: "py", subdirectory: "AgentGuard") else {
             message = "自动更新脚本缺失，请重新构建或安装 TermYes"
             return
         }
         isRunning = true
-        message = "正在检测 Agent 与插件更新…"
+        message = checkOnly ? "正在扫描 Agent 版本…" : "正在检测 Agent 与插件更新…"
         Task {
             let result = await Task.detached(priority: .utility) {
-                Self.execute([script.path])
+                Self.execute(checkOnly ? [script.path, "--check-only"] : [script.path])
             }.value
             isRunning = false
             let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
