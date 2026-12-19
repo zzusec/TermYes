@@ -43,6 +43,23 @@ struct UpdateToolTests {
             UpdateController.runTool(root.appendingPathComponent("missing").path, [])
         }.value
         precondition(missing.status == 127 && !missing.error.isEmpty, "Launch failures must be visible")
-        print("Update tool tests passed: large stdout/stderr, exact arguments, exit status, launch failure.")
+
+        let signed = URL(fileURLWithPath: "/usr/bin/true")
+        let other = URL(fileURLWithPath: "/usr/bin/false")
+        let adHoc = root.appendingPathComponent("ad-hoc")
+        try files.copyItem(at: signed, to: adHoc)
+        let sign = UpdateController.runTool("/usr/bin/codesign", ["--force", "--sign", "-", adHoc.path])
+        precondition(sign.status == 0, sign.error)
+        try UpdateController.checkSigningIdentity(installed: adHoc, staged: signed)
+        try UpdateController.checkSigningIdentity(installed: signed, staged: signed)
+        for candidate in [other, adHoc] {
+            do {
+                try UpdateController.checkSigningIdentity(installed: signed, staged: candidate)
+                preconditionFailure("A signed installation must reject a changed identity")
+            } catch {
+                precondition(error.localizedDescription.contains("签名身份不匹配"))
+            }
+        }
+        print("Update tool tests passed: output capture, launch failures, signing identity and ad-hoc migration.")
     }
 }

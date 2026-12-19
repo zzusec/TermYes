@@ -121,6 +121,7 @@ SKIP_INSTALL=1 ./build.sh
 /usr/bin/python3 -B Tests/test_release.py
 </code></pre>
 <p>The app is written to <code>build/TermYes.app</code>; images and checksums go to <code>dist/</code>. Running <code>./build.sh</code> <strong>without</strong> <code>SKIP_INSTALL=1</code> installs into <code>/Applications/TermYes.app</code>.</p>
+<p>Local builds reuse the installed signing identity, then look for a Developer ID Application or Apple Development certificate on the first build. Set <code>TERMYES_SIGN_IDENTITY</code> to select a certificate explicitly. Without a certificate, builds use ad-hoc signing, which can trigger new macOS permission prompts after every update. Once a certificate is in use, automatic updates must satisfy the installed app’s signing requirement.</p>
 <pre><code class="language-sh">PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -B Tests/test_agent_guard.py
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -B Tests/test_quiet_hours.py
 bash AgentGuard/test.sh

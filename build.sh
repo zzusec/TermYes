@@ -90,9 +90,27 @@ done
 
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
 chmod +x "$APP/Contents/MacOS/TermYes" "$APP/Contents/Helpers/TermYesUpdateInstaller"
-codesign --force --sign - "$APP/Contents/Helpers/TermYesUpdateInstaller"
 plutil -lint "$APP/Contents/Info.plist"
-codesign --force --deep --sign - "$APP"
+
+# Keep the installed signer across builds. An ad-hoc requirement changes with every binary.
+signer="${TERMYES_SIGN_IDENTITY:-}"
+if [[ -z "$signer" && -d "$INSTALL_APP" ]]; then
+  # codesign fails if the original certificate is no longer available.
+  signer="$(codesign -dv --verbose=2 "$INSTALL_APP" 2>&1 | sed -n 's/^Authority=//p' | sed -n '1p')"
+fi
+if [[ -z "$signer" ]]; then
+  signer="$(security find-identity -v -p codesigning | awk '
+    /"Developer ID Application:/ && !distribution { distribution = $2 }
+    /"Apple Development:/ && !development { development = $2 }
+    END { print distribution ? distribution : development }
+  ')"
+fi
+if [[ -z "$signer" ]]; then
+  echo "No code signing identity found. Using ad-hoc signing; macOS may request permissions again." >&2
+  signer="-"
+fi
+codesign --force --sign "$signer" --identifier io.github.zzusec.termosaic.updater "$APP/Contents/Helpers/TermYesUpdateInstaller"
+codesign --force --sign "$signer" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 
 if [[ "${SKIP_INSTALL:-0}" != "1" ]]; then

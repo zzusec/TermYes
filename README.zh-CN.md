@@ -109,6 +109,8 @@ SKIP_INSTALL=1 ./build.sh
 
 应用位于 `build/TermYes.app`；安装包和校验文件位于 `dist/`。直接运行 `./build.sh`、**不设置** `SKIP_INSTALL=1` 时，会安装到 `/Applications/TermYes.app`。
 
+本机构建沿用已安装应用的签名身份，首次选择证书时优先使用 Developer ID Application，其次是 Apple Development。可用 `TERMYES_SIGN_IDENTITY` 指定证书。缺少证书时采用临时签名，升级后 macOS 可能反复要求授权。改用证书签名后，自动更新包必须满足已安装应用的签名要求。
+
 ```sh
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -B Tests/test_agent_guard.py
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -B Tests/test_quiet_hours.py

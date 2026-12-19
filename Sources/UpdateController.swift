@@ -2,6 +2,7 @@
 import Combine
 import CryptoKit
 import Foundation
+import Security
 
 @MainActor
 final class UpdateController: NSObject, ObservableObject {
@@ -227,7 +228,28 @@ final class UpdateController: NSObject, ObservableObject {
 
         let signature = runTool("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedApp.path])
         guard signature.status == 0 else { throw UpdateError.signatureInvalid(signature.error) }
+        try checkSigningIdentity(installed: Bundle.main.bundleURL, staged: stagedApp)
         return stagedApp
+    }
+
+    nonisolated static func checkSigningIdentity(installed: URL, staged: URL) throws {
+        var current: SecStaticCode?
+        var info: CFDictionary?
+        guard SecStaticCodeCreateWithPath(installed as CFURL, [], &current) == errSecSuccess, let current,
+              SecCodeCopySigningInformation(current, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let flags = (info as? [String: Any])?[kSecCodeInfoFlags as String] as? UInt32 else {
+            throw UpdateError.signatureInvalid("无法读取当前应用的签名")
+        }
+        // Older ad-hoc builds identify only their own exact binary. Allow migration to a certificate.
+        if SecCodeSignatureFlags(rawValue: flags).contains(.adhoc) { return }
+
+        var requirement: SecRequirement?
+        var candidate: SecStaticCode?
+        guard SecCodeCopyDesignatedRequirement(current, [], &requirement) == errSecSuccess, let requirement,
+              SecStaticCodeCreateWithPath(staged as CFURL, [], &candidate) == errSecSuccess, let candidate,
+              SecStaticCodeCheckValidity(candidate, SecCSFlags(rawValue: kSecCSCheckAllArchitectures), requirement) == errSecSuccess else {
+            throw UpdateError.signatureInvalid("更新包与当前应用的签名身份不匹配，请使用同一签名身份构建的版本")
+        }
     }
 
     private func validateInstallationPrerequisites() throws {

@@ -121,6 +121,7 @@ SKIP_INSTALL=1 ./build.sh
 /usr/bin/python3 -B Tests/test_release.py
 </code></pre>
 <p>应用位于 <code>build/TermYes.app</code>；安装包和校验文件位于 <code>dist/</code>。直接运行 <code>./build.sh</code>、<strong>不设置</strong> <code>SKIP_INSTALL=1</code> 时，会安装到 <code>/Applications/TermYes.app</code>。</p>
+<p>本机构建沿用已安装应用的签名身份，首次选择证书时优先使用 Developer ID Application，其次是 Apple Development。可用 <code>TERMYES_SIGN_IDENTITY</code> 指定证书。缺少证书时采用临时签名，升级后 macOS 可能反复要求授权。改用证书签名后，自动更新包必须满足已安装应用的签名要求。</p>
 <pre><code class="language-sh">PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -B Tests/test_agent_guard.py
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -B Tests/test_quiet_hours.py
 bash AgentGuard/test.sh
