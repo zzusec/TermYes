@@ -1,4 +1,5 @@
 @preconcurrency import Carbon.HIToolbox
+import AppKit
 import Combine
 import Foundation
 
@@ -71,6 +72,9 @@ final class GlobalHotKeyController: ObservableObject {
 
     private var eventHandler: EventHandlerRef?
     private var hotKey: EventHotKeyRef?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
+    private var transitionReapplyGeneration: UInt64 = 0
     private let hotKeyID = EventHotKeyID(signature: 0x544D4F53, id: 1) // TMOS
 
     private init() {}
@@ -78,10 +82,66 @@ final class GlobalHotKeyController: ObservableObject {
     deinit {
         if let hotKey { UnregisterEventHotKey(hotKey) }
         if let eventHandler { RemoveEventHandler(eventHandler) }
+        for observer in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        for observer in distributedObservers {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
     }
 
     func activateSavedShortcut() {
+        observeSystemTransitions()
         setShortcut(GlobalShortcut.saved, persist: false)
+    }
+
+    /// macOS can silently drop Carbon hot-key registrations across sleep, hibernate,
+    /// screen lock and fast user switching while the process keeps running; the menu
+    /// then looks alive but the display-and-arrange key does nothing. Re-register on
+    /// every transition so the key heals without relaunching the app.
+    private func observeSystemTransitions() {
+        guard workspaceObservers.isEmpty && distributedObservers.isEmpty else { return }
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let names: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification
+        ]
+        workspaceObservers = names.map { name in
+            workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
+                Task { @MainActor in
+                    GlobalHotKeyController.shared.reapplyCurrentShortcutAfterTransition()
+                }
+            }
+        }
+        distributedObservers.append(
+            DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("com.apple.screenIsUnlocked"),
+                object: nil,
+                queue: .main
+            ) { _ in
+                Task { @MainActor in
+                    GlobalHotKeyController.shared.reapplyCurrentShortcutAfterTransition()
+                }
+            }
+        )
+    }
+
+    func reapplyCurrentShortcutAfterTransition() {
+        guard selectedShortcut != .disabled else { return }
+        let shortcut = selectedShortcut
+        // Wake notifications can arrive before the WindowServer is ready to accept
+        // hot keys again; retry once shortly after so a too-early attempt self-heals.
+        // Bursts of wake/session notifications share a single delayed retry.
+        setShortcut(shortcut, persist: false)
+        transitionReapplyGeneration &+= 1
+        let generation = transitionReapplyGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self, self.transitionReapplyGeneration == generation,
+                  self.selectedShortcut == shortcut,
+                  self.selectedShortcut != .disabled else { return }
+            self.setShortcut(shortcut, persist: false)
+        }
     }
 
     func setShortcut(_ shortcut: GlobalShortcut, persist: Bool = true) {

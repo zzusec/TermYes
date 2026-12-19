@@ -1385,6 +1385,8 @@ struct MenuContinueRegression {
         // Do not register any global key or persist a real user preference.
         GlobalHotKeyController.shared.setShortcut(.disabled, persist: false)
         expect(GlobalHotKeyController.shared.selectedShortcut == .disabled && GlobalHotKeyController.shared.registrationError == nil, "Disabling an unregistered shortcut must not leave an error")
+        GlobalHotKeyController.shared.reapplyCurrentShortcutAfterTransition()
+        expect(GlobalHotKeyController.shared.selectedShortcut == .disabled && GlobalHotKeyController.shared.registrationError == nil, "Wake recovery must not re-register a disabled shortcut")
     }
 
     static func receiptValidation() throws {

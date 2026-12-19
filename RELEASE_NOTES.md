@@ -1,3 +1,13 @@
+# TermYes v1.6.51
+
+## 简体中文
+
+- 修复「显示并排列」全局快捷键（默认 `⌘O`）在应用持续运行期间偶发失效、按键无反应的问题：macOS 会在睡眠/休眠唤醒、锁屏解锁及快速用户切换后静默丢弃 Carbon 热键注册，进程仍在但快捷键不再触发；现在会在系统唤醒、屏幕唤醒、会话恢复与屏幕解锁时自动重新注册，并在唤醒后做一次延迟重试，无需重启应用即可恢复呼出与顺时针轮转。
+
+## English
+
+- Fix the display-and-arrange global shortcut (default `⌘O`) silently going dead while the app keeps running: macOS can drop Carbon hot-key registrations after sleep/hibernate, screen unlock and fast user switching. TermYes now re-registers on system wake, screen wake, session activation and screen unlock, with one delayed retry after wake, so recalling and cycling the canvas recovers without relaunching.
+
 # TermYes v1.6.50
 
 ## 简体中文
