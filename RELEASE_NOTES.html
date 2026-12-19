@@ -1,7 +1,16 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>RELEASE_NOTES - TermYes</title><style>
 body{max-width:960px;margin:40px auto;padding:0 24px;color:#202124;background:#fff;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:#075ab5}img{max-width:100%}pre{padding:16px;background:#f2f4f6;overflow:auto}code{font-size:.9em}table{border-collapse:collapse;width:100%;margin:20px 0}th,td{padding:8px 12px;border:1px solid #cdd2d8;text-align:left}h1,h2,h3{line-height:1.3}blockquote{margin-left:0;padding-left:20px;border-left:3px solid #adb5bd}@media print{body{max-width:none;margin:0;padding:0;font-size:11pt}pre{white-space:pre-wrap}a{color:inherit}h1,h2,h3{break-after:avoid}tr,img,pre{break-inside:avoid}}
-</style></head><body><h1>TermYes v1.6.51</h1>
+</style></head><body><h1>TermYes v1.6.52</h1>
+<h2>简体中文</h2>
+<ul>
+<li>主程序和更新助手在本机构建时沿用已有的签名身份，减少升级后 macOS 反复请求权限的情况。首次从临时签名迁移时，系统可能再次请求授权。使用证书签名后，应用会在自动安装前核对新版的签名身份。</li>
+</ul>
+<h2>English</h2>
+<ul>
+<li>Local builds reuse the signing identity for TermYes and its update helper so macOS can recognize them across upgrades. You may need to grant permissions once when moving from an ad-hoc build. Certificate-signed installations check the new app’s signing identity before applying an automatic update.</li>
+</ul>
+<h1>TermYes v1.6.51</h1>
 <h2>简体中文</h2>
 <ul>
 <li>修复「显示并排列」全局快捷键（默认 <code>⌘O</code>）在应用持续运行期间偶发失效、按键无反应的问题：macOS 会在睡眠/休眠唤醒、锁屏解锁及快速用户切换后静默丢弃 Carbon 热键注册，进程仍在但快捷键不再触发；现在会在系统唤醒、屏幕唤醒、会话恢复与屏幕解锁时自动重新注册，并在唤醒后做一次延迟重试，无需重启应用即可恢复呼出与顺时针轮转。</li>

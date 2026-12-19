@@ -1,3 +1,13 @@
+# TermYes v1.6.52
+
+## 简体中文
+
+- 主程序和更新助手在本机构建时沿用已有的签名身份，减少升级后 macOS 反复请求权限的情况。首次从临时签名迁移时，系统可能再次请求授权。使用证书签名后，应用会在自动安装前核对新版的签名身份。
+
+## English
+
+- Local builds reuse the signing identity for TermYes and its update helper so macOS can recognize them across upgrades. You may need to grant permissions once when moving from an ad-hoc build. Certificate-signed installations check the new app’s signing identity before applying an automatic update.
+
 # TermYes v1.6.51
 
 ## 简体中文

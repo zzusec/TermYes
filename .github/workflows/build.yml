@@ -83,6 +83,12 @@ jobs:
         run: |
           VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)"
           test "${GITHUB_REF_NAME}" = "v${VERSION}"
+          # A locally signed release can create the tag that triggered this build.
+          tags="$(gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' --jq '.[].tag_name')"
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$tags"; then
+            echo "Release $GITHUB_REF_NAME already exists. Keeping its signed assets."
+            exit 0
+          fi
           awk '/^# TermYes v/ { if (seen++) exit } { print }' RELEASE_NOTES.md > build/release-notes.md
           gh release create "${GITHUB_REF_NAME}" \
             --verify-tag --draft \
