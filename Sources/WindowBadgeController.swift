@@ -291,6 +291,10 @@ private final class WindowBadgePanel: NSPanel {
         level = .floating
         isExcludedFromWindowsMenu = true
         collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        // Disable AppKit window transform animations: repeated orderFront/orderOut on a
+        // default-animated NSPanel leaks _NSWindowTransformAnimation blocks on the global
+        // user-interactive GCD pool until all 64 worker threads stall and deadlock AESendMessage.
+        animationBehavior = .none
         contentView = badgeView
     }
 
@@ -397,6 +401,20 @@ final class WindowBadgeController {
             panel.close()
         }
         panels.removeAll()
+    }
+
+    func makeBadgePanelForTesting(
+        frame: NSRect,
+        number: Int,
+        isActive: Bool = false,
+        isMonitored: Bool = false
+    ) -> NSPanel {
+        WindowBadgePanel(
+            frame: frame,
+            number: number,
+            isActive: isActive,
+            isMonitored: isMonitored
+        )
     }
 
     private func hideAllPanels() {

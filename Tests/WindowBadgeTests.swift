@@ -129,6 +129,20 @@ struct WindowBadgeTests {
             "Sub-pixel identical badge frames must skip setFrame while real moves update immediately"
         )
 
-        print("Window badge tests passed (stable ①②③ assignment, green active focus state, rotation invariance, gap reuse, continue exclusion, Z-order occlusion, idempotent orderOut, coordinate mapping).")
+        // 7. Badge panels must disable AppKit window transform animations so repeated show/hide
+        // transitions never leak _NSWindowTransformAnimation threads and starve GCD / AppleEvents.
+        let controller = WindowBadgeController(rendersPanels: false)
+        let panel = controller.makeBadgePanelForTesting(
+            frame: CGRect(x: 692, y: 846, width: 20, height: 20),
+            number: 1,
+            isActive: true,
+            isMonitored: true
+        )
+        expect(
+            panel.animationBehavior == .none,
+            "WindowBadgePanel must set animationBehavior = .none to avoid _NSWindowTransformAnimation leaks"
+        )
+
+        print("Window badge tests passed (stable ①②③ assignment, green active focus state, rotation invariance, gap reuse, continue exclusion, Z-order occlusion, idempotent orderOut, no-animation panel, coordinate mapping).")
     }
 }

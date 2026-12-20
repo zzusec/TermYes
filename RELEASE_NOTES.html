@@ -1,7 +1,16 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>RELEASE_NOTES - TermYes</title><style>
 body{max-width:960px;margin:40px auto;padding:0 24px;color:#202124;background:#fff;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:#075ab5}img{max-width:100%}pre{padding:16px;background:#f2f4f6;overflow:auto}code{font-size:.9em}table{border-collapse:collapse;width:100%;margin:20px 0}th,td{padding:8px 12px;border:1px solid #cdd2d8;text-align:left}h1,h2,h3{line-height:1.3}blockquote{margin-left:0;padding-left:20px;border-left:3px solid #adb5bd}@media print{body{max-width:none;margin:0;padding:0;font-size:11pt}pre{white-space:pre-wrap}a{color:inherit}h1,h2,h3{break-after:avoid}tr,img,pre{break-inside:avoid}}
-</style></head><body><h1>TermYes v1.6.53</h1>
+</style></head><body><h1>TermYes v1.6.54</h1>
+<h2>简体中文</h2>
+<ul>
+<li>修复长时间运行后应用卡死、全局快捷键（如 <code>⌘O</code>）与菜单栏无响应的问题：为窗口角标悬浮面板显式禁用 AppKit 窗口变换动画（<code>animationBehavior = .none</code>），避免反复显隐泄漏后台 <code>_NSWindowTransformAnimation</code> 线程并耗尽 GCD 线程池，进而引发主线程 AppleEvent 死锁。</li>
+</ul>
+<h2>English</h2>
+<ul>
+<li>Fixed an issue where TermYes could freeze after running for a while and stop responding to global shortcuts (such as <code>⌘O</code>) and menu bar clicks: window badge panels now explicitly disable AppKit window transform animations (<code>animationBehavior = .none</code>), preventing repeated show/hide cycles from leaking <code>_NSWindowTransformAnimation</code> threads, exhausting the GCD worker pool, and deadlocking main-thread AppleEvents.</li>
+</ul>
+<h1>TermYes v1.6.53</h1>
 <h2>简体中文</h2>
 <ul>
 <li>新增「Agent 版本」菜单，可自动发现守卫适配列表之外的 Agent，查看本机与发行源版本，并手动重新扫描。</li>

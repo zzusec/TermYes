@@ -1,3 +1,13 @@
+# TermYes v1.6.54
+
+## 简体中文
+
+- 修复长时间运行后应用卡死、全局快捷键（如 `⌘O`）与菜单栏无响应的问题：为窗口角标悬浮面板显式禁用 AppKit 窗口变换动画（`animationBehavior = .none`），避免反复显隐泄漏后台 `_NSWindowTransformAnimation` 线程并耗尽 GCD 线程池，进而引发主线程 AppleEvent 死锁。
+
+## English
+
+- Fixed an issue where TermYes could freeze after running for a while and stop responding to global shortcuts (such as `⌘O`) and menu bar clicks: window badge panels now explicitly disable AppKit window transform animations (`animationBehavior = .none`), preventing repeated show/hide cycles from leaking `_NSWindowTransformAnimation` threads, exhausting the GCD worker pool, and deadlocking main-thread AppleEvents.
+
 # TermYes v1.6.53
 
 ## 简体中文
