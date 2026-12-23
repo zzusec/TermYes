@@ -7,6 +7,7 @@ classify(command, absolute_cwd) returns block or safe. Internal warn becomes blo
 """
 
 import datetime
+import errno
 import json
 import os
 from pathlib import Path
@@ -350,6 +351,58 @@ def strip_heredocs(cmd):
     return heredoc_parts(cmd)[0]
 
 
+GIT_GLOBAL_VALUE_OPTIONS = {
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace",
+    "--super-prefix", "--config-env",
+}
+GIT_GLOBAL_FLAG_OPTIONS = {
+    "-p", "--paginate", "-P", "--no-pager", "--bare", "--no-replace-objects",
+    "--no-lazy-fetch", "--no-optional-locks", "--no-advice",
+    "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
+    "--icase-pathspecs", "--exec-path",
+}
+GIT_GLOBAL_PREFIX_OPTIONS = (
+    "--git-dir=", "--work-tree=", "--namespace=",
+    "--super-prefix=", "--config-env=", "--exec-path=",
+)
+
+
+def _normalize_git_words(tail_words):
+    """Skip recognized git global flags and their option-arguments to expose the subcommand."""
+    index = 0
+    total = len(tail_words)
+    while index < total:
+        value, _ = tail_words[index]
+        if value in ("--version", "-v", "--help", "-h"):
+            return None
+        if value in GIT_GLOBAL_VALUE_OPTIONS:
+            index += 2
+            continue
+        if (value.startswith("-C") or value.startswith("-c")) and len(value) > 2:
+            index += 1
+            continue
+        if value in GIT_GLOBAL_FLAG_OPTIONS or value.startswith(GIT_GLOBAL_PREFIX_OPTIONS):
+            index += 1
+            continue
+        break
+    if index >= total:
+        return None
+    subcommand, sub_spelling = tail_words[index]
+    if subcommand.startswith("-") or any(c.isspace() for c in subcommand):
+        return None
+    parts = ["git", subcommand]
+    after_delimiter = False
+    for value, spelling in tail_words[index + 1:]:
+        if not after_delimiter and value == "--":
+            after_delimiter = True
+            parts.append("--")
+        elif not after_delimiter and value.startswith("-") and not any(c.isspace() for c in value):
+            parts.append(value)
+        else:
+            parts.append(mask_strings(spelling))
+    return " ".join(parts)
+
+
 def build_scan_text(cmd, depth=0):
     """Mask data while preserving executable names, options and path operands."""
     if depth >= 16:
@@ -368,8 +421,13 @@ def build_scan_text(cmd, depth=0):
             # The first argv word is executable even when the shell quotes it.
             start = len(words) - len(args)
             name = os.path.basename(args[0])
+            tail = words[start + 1:]
+            if name == "git":
+                git_norm = _normalize_git_words(tail)
+                if git_norm:
+                    normalized.append(git_norm)
             parts = [name]
-            for index, (value, spelling) in enumerate(words[start + 1:], 1):
+            for index, (value, spelling) in enumerate(tail, 1):
                 semantic = (
                     (name in ("git", "npm", "docker", "diskutil") and index == 1)
                     or (name in ("git", "crontab", "docker", "chmod", "chown") and value.startswith("-"))
@@ -682,6 +740,116 @@ def rm_level(kind, policy):
     return "safe"
 
 
+_RM_SEVERITY = {"safe": 0, "warn": 1, "block": 2}
+
+
+def _stricter_rm_level(left, right):
+    return left if _RM_SEVERITY[left] >= _RM_SEVERITY[right] else right
+
+
+def _check_git_marker(directory, follow_leaf_symlink=False):
+    """Identify directory .git and valid gitfile layouts without spawning git."""
+    try:
+        if not follow_leaf_symlink and os.path.islink(directory):
+            return None
+    except OSError:
+        return "unknown"
+    dot_git = os.path.join(directory, ".git")
+    try:
+        info = os.lstat(dot_git)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        return "unknown"
+    if stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        return "git_root"
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 8192:
+        return "unknown"
+    try:
+        with open(dot_git, "rb") as handle:
+            text = handle.read(8193).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return "unknown"
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if lines and lines[0].startswith("gitdir:") and lines[0][7:].strip():
+        return "git_root"
+    return "unknown"
+
+
+def _path_traversal_accessible(target):
+    """Return False when intermediate path resolution fails due to loop or permissions."""
+    current = target
+    visited = set()
+    while current and current not in visited:
+        visited.add(current)
+        try:
+            os.lstat(current)
+            try:
+                os.stat(current)
+            except FileNotFoundError:
+                # A broken intermediate symlink still resolves lexically via realpath.
+                pass
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EACCES, errno.EPERM):
+                    return False
+                return False
+            return True
+        except FileNotFoundError:
+            parent = os.path.dirname(current)
+            if parent == current:
+                return True
+            current = parent
+        except OSError:
+            return False
+    return True
+
+
+def _resolve_rm_effective_path(lexical_p, follow_leaf):
+    if lexical_p == "/":
+        return "/"
+    if follow_leaf:
+        if not _path_traversal_accessible(lexical_p):
+            return None
+        return os.path.normpath(os.path.realpath(lexical_p))
+    parent = os.path.dirname(lexical_p) or "/"
+    leaf = os.path.basename(lexical_p)
+    if not _path_traversal_accessible(parent):
+        return None
+    resolved_parent = os.path.realpath(parent)
+    return os.path.normpath(os.path.join(resolved_parent, leaf))
+
+
+def _single_rm_path_level(p, ncwd, nhome, temp_roots, policy, follow_leaf_symlink=False):
+    if p == "/":
+        return rm_level("root", policy)
+    if p == nhome:
+        return rm_level("home", policy)
+    parts = p.strip("/").split("/")
+    if len(parts) == 1:
+        return rm_level("top_level", policy)  # /etc、/usr、/tmp 等一级目录整删
+    if parts[0] == "Users" and len(parts) == 2:
+        return rm_level("user_home", policy)  # 整个用户目录
+
+    if ncwd:
+        if p == ncwd or ncwd.startswith(p + "/"):
+            return rm_level("cwd_tree", policy)  # 删当前所在目录(所在项目)或其祖先
+    inside_home = p.startswith(nhome + "/")
+    if inside_home and "/" not in p[len(nhome) + 1:]:
+        return rm_level("home_child", policy)  # 家目录直接子项,多半是整个项目/重要目录
+
+    # 临时目录要在 .git 之前判掉:/tmp 下的一律算临时,包括临时 git clone。
+    if any(p.startswith(root + "/") for root in temp_roots):
+        return "safe"
+
+    git_kind = _check_git_marker(p, follow_leaf_symlink=follow_leaf_symlink)
+    if git_kind is not None:
+        return rm_level(git_kind, policy)
+
+    if inside_home:
+        return "safe"
+    return rm_level("outside_home", policy)  # 系统路径、其他用户、外接卷等
+
+
 def rm_target_level(path, cwd, home, policy):
     """单个 rm -rf 目标的级别:
     block = 根/家目录/整个用户目录/一级系统目录;
@@ -695,55 +863,53 @@ def rm_target_level(path, cwd, home, policy):
         # 通配符按固定父目录的清单分类判定。
         head = path[:glob.start()]
         prefix, stub = head.rsplit("/", 1) if "/" in head else ("", head)
-        if prefix in policy["temporaryRoots"] and stub:
-            return "safe"      # /tmp/foo-* 具名前缀；清空整个临时目录按清单拒绝
+        raw_temp_roots = set(policy["temporaryRoots"])
+        if prefix in raw_temp_roots and stub:
+            # Verify prefix itself doesn't traverse a symlink out of temporaryRoots.
+            resolved_prefix = _resolve_rm_effective_path(os.path.normpath(prefix), True)
+            resolved_temps = raw_temp_roots | {os.path.normpath(os.path.realpath(r)) for r in raw_temp_roots}
+            if resolved_prefix in resolved_temps:
+                return "safe"  # /tmp/foo-* 具名前缀；清空整个临时目录按清单拒绝
         parent = prefix or ("/" if path.startswith("/") else ".")
-        return rm_target_level(parent, cwd, home, policy)
-    if path == "~":
-        p = home
+        return rm_target_level(parent + "/", cwd, home, policy)
+    trailing_slash = len(path) > 1 and path.endswith("/")
+    if path == "~" or path == "~/":
+        raw_p = home
     elif path.startswith("~/"):
-        p = os.path.join(home, path[2:])
+        raw_p = os.path.join(home, path[2:])
     elif path.startswith("/"):
-        p = path
+        raw_p = path
     elif cwd:
-        p = os.path.join(cwd, path)
+        raw_p = os.path.join(cwd, path)
     else:
         return rm_level("unknown", policy)
-    p = os.path.normpath(p)
+    lexical_p = os.path.normpath(raw_p)
+    lexical_cwd = os.path.normpath(cwd) if cwd else None
+    lexical_home = os.path.normpath(home)
+    temp_roots = list(policy["temporaryRoots"])
 
-    if p == "/":
-        return rm_level("root", policy)
-    if p == home:
-        return rm_level("home", policy)
-    parts = p.strip("/").split("/")
-    if len(parts) == 1:
-        return rm_level("top_level", policy)  # /etc、/usr、/tmp 等一级目录整删
-    if parts[0] == "Users" and len(parts) == 2:
-        return rm_level("user_home", policy)  # 整个用户目录
+    lexical_level = _single_rm_path_level(
+        lexical_p, lexical_cwd, lexical_home, temp_roots, policy,
+        follow_leaf_symlink=trailing_slash,
+    )
 
-    if cwd:
-        ncwd = os.path.normpath(cwd)
-        if p == ncwd or ncwd.startswith(p + "/"):
-            return rm_level("cwd_tree", policy)  # 删当前所在目录(所在项目)或其祖先
-    inside_home = p.startswith(home + "/")
-    if inside_home and "/" not in p[len(home) + 1:]:
-        return rm_level("home_child", policy)  # 家目录直接子项,多半是整个项目/重要目录
+    resolved_p = _resolve_rm_effective_path(lexical_p, follow_leaf=trailing_slash)
+    if resolved_p is None:
+        return _stricter_rm_level(lexical_level, rm_level("unknown", policy))
+    if not _path_traversal_accessible(lexical_home) or (lexical_cwd and not _path_traversal_accessible(lexical_cwd)):
+        return _stricter_rm_level(lexical_level, rm_level("unknown", policy))
 
-    # 临时目录要在 .git 之前判掉:/tmp 下的一律算临时,包括临时 git clone。
-    # 否则下面的 .git 检查会把 /tmp/某个仓库 当成「整个项目」拦下来 ——
-    # 删不掉自己刚 clone 的目录,很常见也很烦。
-    if any(p.startswith(root + "/") for root in policy["temporaryRoots"]):
-        return "safe"
-
-    try:
-        if os.path.isdir(os.path.join(p, ".git")):
-            return rm_level("git_root", policy)  # git 仓库根 = 整个项目
-    except OSError:
-        return rm_level("unknown", policy)
-
-    if inside_home:
-        return "safe"
-    return rm_level("outside_home", policy)  # 系统路径、其他用户、外接卷等
+    resolved_home = os.path.normpath(os.path.realpath(lexical_home))
+    resolved_cwd = os.path.normpath(os.path.realpath(lexical_cwd)) if lexical_cwd else None
+    resolved_temp_roots = list(dict.fromkeys([
+        *temp_roots,
+        *(os.path.normpath(os.path.realpath(r)) for r in temp_roots),
+    ]))
+    resolved_level = _single_rm_path_level(
+        resolved_p, resolved_cwd, resolved_home, resolved_temp_roots, policy,
+        follow_leaf_symlink=trailing_slash,
+    )
+    return _stricter_rm_level(lexical_level, resolved_level)
 
 
 ASSIGN_RE = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.S)

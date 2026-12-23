@@ -79,9 +79,10 @@ struct MenuPresentationTests {
         let intervalSubmenu = singleTerminalMenu?.items.first { $0.title.hasPrefix("检测间隔") }?.submenu
         let guardMenu = root.items.first { $0.title == "命令守卫" }?.submenu
         let moreMenu = guardMenu?.items.first { $0.title == "更多 Agent" }?.submenu
+        let settingsMenu = guardMenu?.items.first { $0.title == "设置与继续" }?.submenu
         let updateMenu = guardMenu?.items.first { $0.title == "更新" }?.submenu
         let agentMenu = guardMenu?.items.first { $0.title.hasPrefix("Claude Code") }?.submenu
-        expect(guardMenu != nil && moreMenu != nil && updateMenu != nil && agentMenu != nil, "Production menus must include nested Command Guard entries")
+        expect(guardMenu != nil && moreMenu != nil && settingsMenu != nil && updateMenu != nil && agentMenu != nil, "Production menus must include nested Command Guard entries")
         expect(watchdogMenu != nil && moreTerminalsMenu != nil && singleTerminalMenu != nil && intervalSubmenu != nil, "Production menus must include paginated Terminal Watchdog and interval entries")
         expect(guardMenu?.items.contains { $0.title.contains("状态详情") } != true, "Command Guard must not expose 状态详情")
         expect(moreMenu?.items.contains { $0.title.contains("zcode") } == true, "The 7th Agent must move into 更多 Agent")
@@ -94,6 +95,7 @@ struct MenuPresentationTests {
             ("检测间隔", intervalSubmenu!),
             ("命令守卫", guardMenu!),
             ("更多 Agent", moreMenu!),
+            ("设置与继续", settingsMenu!),
             ("更新", updateMenu!),
             ("Agent", agentMenu!),
         ] {
@@ -163,6 +165,7 @@ struct MenuPresentationTests {
             item.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)
             let submenu = NSMenu()
             submenu.addItem(withTitle: MenuPresentation.title("启用监控（每 4 分 30 秒）"), action: nil, keyEquivalent: "")
+            submenu.addItem(withTitle: "仅提醒（不自动输入）", action: nil, keyEquivalent: "")
             let intervalItem = NSMenuItem(title: MenuPresentation.title("检测间隔：4 分 30 秒"), action: nil, keyEquivalent: "")
             let intervalMenu = NSMenu()
             for preset in ["1 分钟", "2 分钟", "4 分钟", "4 分 30 秒", "5 分钟", "10 分钟"] {
@@ -200,10 +203,23 @@ struct MenuPresentationTests {
         menu.addItem(.separator())
         addAgentPages(to: menu, agentNames: agentNames)
         menu.addItem(.separator())
+        let settings = NSMenuItem(title: "设置与继续", action: nil, keyEquivalent: "")
+        let settingsSubmenu = NSMenu()
+        settingsSubmenu.addItem(withTitle: "启用后台守卫管理", action: nil, keyEquivalent: "")
+        settingsSubmenu.addItem(withTitle: "自动实测（会调用模型）", action: nil, keyEquivalent: "")
+        settingsSubmenu.addItem(.separator())
+        settingsSubmenu.addItem(withTitle: "立即执行一次继续", action: nil, keyEquivalent: "")
+        settingsSubmenu.addItem(withTitle: "查看最近继续结果…", action: nil, keyEquivalent: "")
+        settings.submenu = settingsSubmenu
+        menu.addItem(settings)
         let updates = NSMenuItem(title: "更新", action: nil, keyEquivalent: "")
         let updateMenu = NSMenu()
-        updateMenu.addItem(withTitle: MenuPresentation.title("危险清单 v3"), action: nil, keyEquivalent: "")
+        updateMenu.addItem(withTitle: MenuPresentation.title("危险清单 v4"), action: nil, keyEquivalent: "")
         updateMenu.addItem(withTitle: "更新清单", action: nil, keyEquivalent: "")
+        updateMenu.addItem(.separator())
+        updateMenu.addItem(withTitle: "自动检测并升级", action: nil, keyEquivalent: "")
+        updateMenu.addItem(withTitle: "仅检测版本（不自动升级）", action: nil, keyEquivalent: "")
+        updateMenu.addItem(withTitle: "关闭后台版本检测", action: nil, keyEquivalent: "")
         updateMenu.addItem(.separator())
         updateMenu.addItem(withTitle: "更新 Agent 与扩展", action: nil, keyEquivalent: "")
         updateMenu.addItem(withTitle: "更新详情…", action: nil, keyEquivalent: "")
@@ -226,6 +242,8 @@ struct MenuPresentationTests {
             submenu.addItem(withTitle: "暂停 1 小时", action: nil, keyEquivalent: "")
             submenu.addItem(.separator())
             submenu.addItem(withTitle: "实测（模型请求）", action: nil, keyEquivalent: "")
+            submenu.addItem(.separator())
+            submenu.addItem(withTitle: "退出管理并恢复权限", action: nil, keyEquivalent: "")
             item.submenu = submenu
             menu.addItem(item)
         }

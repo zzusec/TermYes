@@ -77,6 +77,50 @@ if grep -q "Restored existing application\|Update installed and" "$CLEANUP/clean
 fi
 chflags nouchg "$CLEANUP/Backup.app/undeletable"
 
+# A hanging sub-tool (ignoring SIGTERM and spawning a child) must time out, terminate its
+# process group, and restore Installed.app from Backup.app without losing the recoverable copy.
+python3 -I - "$ROOT" "Sources/UpdateInstaller.swift" <<'PY'
+import pathlib
+import sys
+root = pathlib.Path(sys.argv[1])
+source = pathlib.Path(sys.argv[2]).read_text()
+hang = root / "hanging-ditto"
+hang.write_text(
+    "#!/usr/bin/python3\n"
+    "import os, pathlib, signal, subprocess, sys, time\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "child = subprocess.Popen([sys.executable, '-c', 'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+    "pathlib.Path(sys.argv[-1] + '.pids').write_text(f'{os.getpid()} {child.pid}')\n"
+    "time.sleep(30)\n"
+)
+hang.chmod(0o700)
+assert '"/usr/bin/ditto"' in source
+(root / "TimeoutInstaller.swift").write_text(source.replace('"/usr/bin/ditto"', '"' + str(hang) + '"'))
+PY
+TIMEOUT_HELPER="$ROOT/TimeoutInstaller"
+swiftc -parse-as-library "$ROOT/TimeoutInstaller.swift" -o "$TIMEOUT_HELPER"
+HANG_CASE="$ROOT/hang-case"
+mkdir "$HANG_CASE"
+ditto "$APP" "$HANG_CASE/Installed.app"
+ditto "$APP" "$HANG_CASE/Staged.app"
+if TERMOSAIC_UPDATE_SKIP_LAUNCH=1 TERMOSAIC_INSTALLER_TOOL_TIMEOUT=0.3 "$TIMEOUT_HELPER" \
+  999999 "$HANG_CASE/Staged.app" "$HANG_CASE/Installed.app" "$HANG_CASE/Backup.app" "$HANG_CASE/hang.log"; then
+  echo "Hanging sub-tool unexpectedly succeeded" >&2
+  exit 1
+fi
+codesign --verify --deep --strict "$HANG_CASE/Installed.app"
+test ! -e "$HANG_CASE/Backup.app"
+grep -q "Restored existing application" "$HANG_CASE/hang.log"
+for pid in $(< "$HANG_CASE/Installed.app.pids"); do
+  if kill -0 "$pid" 2>/dev/null; then
+    sleep 0.2
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "Hanging sub-tool left process $pid alive" >&2
+      exit 1
+    fi
+  fi
+done
+
 # Replace only open's executable in a temporary source copy. This exercises the
 # normal recovery path without ever launching the real application.
 python3 -I - "$ROOT" "Sources/UpdateInstaller.swift" <<'PY'

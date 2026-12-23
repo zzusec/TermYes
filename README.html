@@ -28,7 +28,7 @@ body{max-width:960px;margin:40px auto;padding:0 24px;color:#202124;background:#f
 <li><strong>Less desktop clutter.</strong> Show or hide the canvas together, including minimized windows, while processes keep running. No Dock icon, embedded shell, or permanent control window; other applications' windows are not rearranged.</li>
 <li><strong>Keyboard access.</strong> A configurable global shortcut brings the canvas back. The default is <code>⌘O</code>; change it if you need to preserve another application's Open command.</li>
 <li><strong>One place for Agent safety.</strong> Detect and repair YOLO-equivalent modes when TermYes starts, automatically live-verify Agents that are not yet passing, install/update guards from the menu, and keep dangerous shell commands blocked even when the client itself will not ask.</li>
-<li><strong>Best-effort checks before launch.</strong> New zsh terminals install a lightweight agent launcher that checks guard configuration and YOLO mode before starting the selected client; failures produce warnings but do not block automatic-execution mode. Installed guard files do not prove that the client has loaded and trusted its hooks.</li>
+<li><strong>Fail-closed readiness checks before launch.</strong> Managed zsh functions and binary wrappers check guard configuration and YOLO readiness before starting a managed client; missing coordinators, lock conflicts, or failed guard checks refuse managed auto-approval launch rather than continuing unguarded. Clients can exit management from the menu to restore pre-install permissions. Installed guard files alone still do not prove that the client has loaded and trusted its hooks.</li>
 <li><strong>In-app updates.</strong> Check the public GitHub Release redirect without using the anonymous API quota, then download versioned images, verify checksums and application signatures, and replace and relaunch with a backup for recovery.</li>
 <li><strong>Agent versions and automatic upgrades.</strong> Open Agent Versions to see local and upstream versions, or rescan to check without installing updates. At startup and every 30 minutes, TermYes uses the ACP registry and local metadata to discover Agents installed through global npm, Bun, Homebrew core formulae, uv and pipx. Discovered tools get read-only checks. Supported clients can upgrade through their existing channels.</li>
 <li><strong>Temporarily pause one Agent's review.</strong> Open Command Guard and select an Agent to pause review for 15 minutes or one hour, or resume early. YOLO mode stays enabled. Dangerous commands are not blocked during the pause; expiry restores review even when TermYes is closed.</li>
@@ -37,7 +37,7 @@ body{max-width:960px;margin:40px auto;padding:0 24px;color:#202124;background:#f
 <h2>Install</h2>
 <p>Requires <strong>macOS 13+</strong>, on Apple Silicon or Intel.</p>
 <ol>
-<li>Download the latest published version from <a href="https://github.com/zzusec/TermYes/releases/latest">GitHub Releases</a>. The v1.6.54 build artifact is at <code>dist/TermYes-v1.6.54-macOS.dmg</code>.</li>
+<li>Download the latest published version from <a href="https://github.com/zzusec/TermYes/releases/latest">GitHub Releases</a>. The v1.6.55 build artifact is at <code>dist/TermYes-v1.6.55-macOS.dmg</code>.</li>
 <li>Open it and drag <strong>TermYes.app</strong> to <strong>Applications</strong>.</li>
 <li>Launch TermYes and allow it to control Terminal when requested:
    <strong>System Settings → Privacy &amp; Security → Automation → TermYes → Terminal</strong>.</li>
@@ -49,7 +49,7 @@ body{max-width:960px;margin:40px auto;padding:0 24px;color:#202124;background:#f
 <p>The GitHub repository is now <strong><code>zzusec/TermYes</code></strong>. Existing Termosaic links redirect to the renamed repository, while bundle identity and compatibility image names remain stable.</p>
 <ul>
 <li>The bundle identifier, saved preferences, guard runtime directories, and restore records retain their existing identifiers. The rename does not intentionally reset them; macOS may still request automation permission again.</li>
-<li>v1.6.54 includes a <strong><code>Termosaic-v1.6.54-macOS.dmg</code> compatibility image</strong> for older updaters. Both images contain the same signed TermYes app and are uploaded together when the release is published.</li>
+<li>v1.6.55 includes a <strong><code>Termosaic-v1.6.55-macOS.dmg</code> compatibility image</strong> for older updaters. Both images contain the same signed TermYes app and are uploaded together when the release is published.</li>
 <li>An automatic upgrade can keep the installed folder named <code>Termosaic.app</code> while the app displays <strong>TermYes</strong>. Do not run the old and new copies simultaneously.</li>
 <li>Guard installation does not delete the old bypass-yes checkout. Newly installed runtime files no longer depend on that checkout.</li>
 </ul>

@@ -1,7 +1,22 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>RELEASE_NOTES - TermYes</title><style>
 body{max-width:960px;margin:40px auto;padding:0 24px;color:#202124;background:#fff;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:#075ab5}img{max-width:100%}pre{padding:16px;background:#f2f4f6;overflow:auto}code{font-size:.9em}table{border-collapse:collapse;width:100%;margin:20px 0}th,td{padding:8px 12px;border:1px solid #cdd2d8;text-align:left}h1,h2,h3{line-height:1.3}blockquote{margin-left:0;padding-left:20px;border-left:3px solid #adb5bd}@media print{body{max-width:none;margin:0;padding:0;font-size:11pt}pre{white-space:pre-wrap}a{color:inherit}h1,h2,h3{break-after:avoid}tr,img,pre{break-inside:avoid}}
-</style></head><body><h1>TermYes v1.6.54</h1>
+</style></head><body><h1>TermYes v1.6.55</h1>
+<h2>简体中文</h2>
+<ul>
+<li><strong>守卫启动失败关闭与完整事务恢复</strong>：受管 wrapper 与 zsh 启动函数在协调器缺失、锁冲突或守卫检查失败时拒绝附加免确认参数启动；安装前先完成全量配置校验并共享失败回滚边界，保留用户自维护的 Shell <code>deny</code>/<code>ask</code>/<code>disallowedTools</code> 规则，支持按 Agent 退出受管模式并恢复安装前权限与 shell 启动配置。</li>
+<li><strong>危险清单 v4 与路径分级加固</strong>：识别并跳过 Git 常见全局参数（如 <code>-C</code>、<code>-c</code>、<code>--no-pager</code>、<code>--git-dir</code>、<code>--work-tree</code>）后再匹配危险子命令；<code>rm -rf</code> 路径分级同时检查文本路径与解析父目录符号链接后的实际作用范围（区分删除末端链接本身与穿越中间链接），并支持 Git worktree、子模块与分离 gitfile 布局的项目根保护。</li>
+<li><strong>终端监控会话隔离与自动输入保护</strong>：监控读写绑定终端标签页 TTY、底层会话身份与受支持的 Agent 进程，1.5 秒静止复核与 250ms 补发回车前均严格复验读取成功与空输入状态，覆盖多行/折行草稿、多类提示符与输入法组合态，非受管普通静默进程仅观察不自动输入，并新增「仅提醒（不自动输入）」开关。</li>
+<li><strong>定时继续、Claude 通道与更新器超时防护</strong>：Codex 定时继续支持按项目会话 ID 与工作目录精确恢复并校验目录/会话存在性，结果以有界大小写入 <code>0600</code> 私有文件保留最多 7 天供菜单查看与清理；npm 安装的 Claude 遵循 <code>autoUpdatesChannel</code>（<code>stable</code>/<code>latest</code>）设置；应用更新器外部工具调用增加独立进程组超时与清理。</li>
+</ul>
+<h2>English</h2>
+<ul>
+<li><strong>Fail-closed guard launch and transactional restore</strong>: Managed wrappers and zsh entry points now refuse YOLO launch when the coordinator is missing, locked, or readiness fails; guard installation validates inputs up front and rolls back permission/shell changes on failure, preserves user-authored Shell <code>deny</code>/<code>ask</code>/<code>disallowedTools</code> rules, and supports per-Agent opt-out with exact permission and shell restoration.</li>
+<li><strong>Danger policy v4 and symlink/gitfile path grading</strong>: Command classification skips Git global options (<code>-C</code>, <code>-c</code>, <code>--no-pager</code>, <code>--git-dir</code>, <code>--work-tree</code>) before matching dangerous subcommands; <code>rm -rf</code> grading resolves parent symlinks without misclassifying leaf symlink unlinks and protects Git worktree, submodule, and separate-gitdir <code>.git</code> file roots.</li>
+<li><strong>Terminal Monitor session isolation and draft safety</strong>: Watchdog reads and writes bind to verified tab TTY, session identity, and supported Agent processes, aborting on tab switches, session recreation, or failed confirmation/pre-Enter reads; draft detection covers multiline/wrapped prompts, <code>&gt;</code>/<code>»</code> markers, and inline IME composition, while non-Agent processes remain observe-only alongside a per-window Notify-Only toggle.</li>
+<li><strong>Scheduled continue, Claude npm channel, and updater tool timeouts</strong>: Codex continue resolves and validates explicit or most-recent project session IDs and working directories, saving bounded replies to <code>0600</code> private files (7-day retention) for post-run inspection; npm-installed Claude honors <code>autoUpdatesChannel</code> (<code>stable</code>/<code>latest</code>); app updater sub-tools enforce process-group timeouts and cleanup.</li>
+</ul>
+<h1>TermYes v1.6.54</h1>
 <h2>简体中文</h2>
 <ul>
 <li>修复长时间运行后应用卡死、全局快捷键（如 <code>⌘O</code>）与菜单栏无响应的问题：为窗口角标悬浮面板显式禁用 AppKit 窗口变换动画（<code>animationBehavior = .none</code>），避免反复显隐泄漏后台 <code>_NSWindowTransformAnimation</code> 线程并耗尽 GCD 线程池，进而引发主线程 AppleEvent 死锁。</li>

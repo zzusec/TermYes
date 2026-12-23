@@ -1,3 +1,19 @@
+# TermYes v1.6.55
+
+## 简体中文
+
+- **守卫启动失败关闭与完整事务恢复**：受管 wrapper 与 zsh 启动函数在协调器缺失、锁冲突或守卫检查失败时拒绝附加免确认参数启动；安装前先完成全量配置校验并共享失败回滚边界，保留用户自维护的 Shell `deny`/`ask`/`disallowedTools` 规则，支持按 Agent 退出受管模式并恢复安装前权限与 shell 启动配置。
+- **危险清单 v4 与路径分级加固**：识别并跳过 Git 常见全局参数（如 `-C`、`-c`、`--no-pager`、`--git-dir`、`--work-tree`）后再匹配危险子命令；`rm -rf` 路径分级同时检查文本路径与解析父目录符号链接后的实际作用范围（区分删除末端链接本身与穿越中间链接），并支持 Git worktree、子模块与分离 gitfile 布局的项目根保护。
+- **终端监控会话隔离与自动输入保护**：监控读写绑定终端标签页 TTY、底层会话身份与受支持的 Agent 进程，1.5 秒静止复核与 250ms 补发回车前均严格复验读取成功与空输入状态，覆盖多行/折行草稿、多类提示符与输入法组合态，非受管普通静默进程仅观察不自动输入，并新增「仅提醒（不自动输入）」开关。
+- **定时继续、Claude 通道与更新器超时防护**：Codex 定时继续支持按项目会话 ID 与工作目录精确恢复并校验目录/会话存在性，结果以有界大小写入 `0600` 私有文件保留最多 7 天供菜单查看与清理；npm 安装的 Claude 遵循 `autoUpdatesChannel`（`stable`/`latest`）设置；应用更新器外部工具调用增加独立进程组超时与清理。
+
+## English
+
+- **Fail-closed guard launch and transactional restore**: Managed wrappers and zsh entry points now refuse YOLO launch when the coordinator is missing, locked, or readiness fails; guard installation validates inputs up front and rolls back permission/shell changes on failure, preserves user-authored Shell `deny`/`ask`/`disallowedTools` rules, and supports per-Agent opt-out with exact permission and shell restoration.
+- **Danger policy v4 and symlink/gitfile path grading**: Command classification skips Git global options (`-C`, `-c`, `--no-pager`, `--git-dir`, `--work-tree`) before matching dangerous subcommands; `rm -rf` grading resolves parent symlinks without misclassifying leaf symlink unlinks and protects Git worktree, submodule, and separate-gitdir `.git` file roots.
+- **Terminal Monitor session isolation and draft safety**: Watchdog reads and writes bind to verified tab TTY, session identity, and supported Agent processes, aborting on tab switches, session recreation, or failed confirmation/pre-Enter reads; draft detection covers multiline/wrapped prompts, `>`/`»` markers, and inline IME composition, while non-Agent processes remain observe-only alongside a per-window Notify-Only toggle.
+- **Scheduled continue, Claude npm channel, and updater tool timeouts**: Codex continue resolves and validates explicit or most-recent project session IDs and working directories, saving bounded replies to `0600` private files (7-day retention) for post-run inspection; npm-installed Claude honors `autoUpdatesChannel` (`stable`/`latest`); app updater sub-tools enforce process-group timeouts and cleanup.
+
 # TermYes v1.6.54
 
 ## 简体中文

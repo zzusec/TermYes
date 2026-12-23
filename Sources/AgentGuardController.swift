@@ -5,6 +5,8 @@ import Foundation
 struct AgentGuardClient: Decodable, Identifiable {
     let id: String
     let name: String
+    let managed: Bool?
+    let guardManagementEnabled: Bool?
     let guardReady: Bool
     let guardConfigured: Bool?
     let guardPaused: Bool?
@@ -28,8 +30,12 @@ struct AgentGuardClient: Decodable, Identifiable {
     let guardLiveStatus: String?
     let guardLiveReason: String?
 
+    var isManaged: Bool {
+        managed ?? true
+    }
+
     var configurationReady: Bool {
-        detected && permissionReady && (guardConfigured ?? guardReady) && serviceError == nil
+        detected && isManaged && permissionReady && (guardConfigured ?? guardReady) && serviceError == nil
     }
 
     var isGuardPaused: Bool {
@@ -90,12 +96,24 @@ final class AgentGuardController: ObservableObject {
     @Published private(set) var isWorking = false
     @Published private(set) var lastCheckFailed = false
     @Published private(set) var message = "正在检测 Agent YOLO 模式与命令守卫"
+    @Published private(set) var guardManagementEnabled: Bool = {
+        if UserDefaults.standard.object(forKey: "termyes.agentGuard.enabled") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "termyes.agentGuard.enabled")
+    }()
+    @Published private(set) var autoVerifyEnabled: Bool = {
+        if UserDefaults.standard.object(forKey: "termyes.agentGuard.autoVerify") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "termyes.agentGuard.autoVerify")
+    }()
     private var details = ""
     private var timer: Timer?
     private var lifecycleGeneration = 0
 
     func refresh() { run("status") }
     func start() {
+        guard guardManagementEnabled else {
+            run("status")
+            return
+        }
         run("monitor")
         guard timer == nil else { return }
         let timer = Timer(timeInterval: 300, target: self, selector: #selector(checkAgain), userInfo: nil, repeats: true)
@@ -107,8 +125,26 @@ final class AgentGuardController: ObservableObject {
         timer = nil
         lifecycleGeneration += 1
     }
+    func setGuardManagementEnabled(_ enabled: Bool) {
+        guardManagementEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "termyes.agentGuard.enabled")
+        if !enabled {
+            stop()
+        }
+        run("set-guard-enabled", extraArguments: ["--enabled", enabled ? "on" : "off"])
+        if enabled, timer == nil {
+            let timer = Timer(timeInterval: 300, target: self, selector: #selector(checkAgain), userInfo: nil, repeats: true)
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+        }
+    }
+    func setAutoVerifyEnabled(_ enabled: Bool) {
+        autoVerifyEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "termyes.agentGuard.autoVerify")
+    }
     func repairUnready() { run("repair-unready") }
     func repair(_ client: AgentGuardClient) { run("repair-client", client: client.id) }
+    func unmanage(_ client: AgentGuardClient) { run("unmanage-client", client: client.id) }
     func checkPolicy() { run("policy-update") }
     func verifyAll() { run("verify") }
     func verify(_ client: AgentGuardClient) { run("verify-client", client: client.id) }
@@ -170,18 +206,22 @@ final class AgentGuardController: ObservableObject {
             }.value
             details = "操作：\(action) · 退出码：\(result.0)\n" +
                 String(decoding: result.1, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            let statusActions = ["status", "monitor", "policy-update", "repair-unready", "repair-client", "verify", "verify-client", "verify-pending", "pause-client", "resume-client"]
+            let statusActions = ["status", "monitor", "policy-update", "repair-unready", "repair-client", "verify", "verify-client", "verify-pending", "pause-client", "resume-client", "unmanage-client", "set-guard-enabled"]
             if statusActions.contains(action) {
                 do {
                     clients = try JSONDecoder().decode([AgentGuardClient].self, from: result.1)
+                    if let remoteEnabled = clients.first?.guardManagementEnabled {
+                        guardManagementEnabled = remoteEnabled
+                    }
                     let detected = clients.filter(\.detected)
-                    let ready = detected.filter(\.permissionReady).count
-                    let guarded = detected.filter(\.guardReady).count
-                    let failed = detected.first { candidate in
+                    let managedDetected = detected.filter(\.isManaged)
+                    let ready = managedDetected.filter(\.permissionReady).count
+                    let guarded = managedDetected.filter(\.guardReady).count
+                    let failed = managedDetected.first { candidate in
                         (action != "repair-client" || candidate.id == client) &&
                             !candidate.configurationReady
                     }
-                    let verificationFailed = (action == "verify" || action == "verify-client") && detected.contains {
+                    let verificationFailed = (action == "verify" || action == "verify-client") && managedDetected.contains {
                         (action != "verify-client" || $0.id == client) && !$0.isGuardPaused && $0.liveStatus != "passed"
                     }
                     lastCheckFailed = result.0 != 0 || clients.first?.policyError == true || failed != nil || verificationFailed
@@ -189,7 +229,17 @@ final class AgentGuardController: ObservableObject {
                     let repairSucceeded = result.0 == 0 && repaired.map {
                         $0.permissionReady && $0.guardReady && $0.serviceError == nil
                     } == true
-                    if action == "pause-client" || action == "resume-client" {
+                    if action == "unmanage-client" {
+                        let target = detected.first { $0.id == client }
+                        if result.0 != 0 || target?.serviceError != nil {
+                            lastCheckFailed = true
+                            message = "退出管理失败：\(target?.serviceError ?? "请查看详情")"
+                        } else {
+                            message = "\(target?.name ?? client ?? "Agent") 已退出管理并恢复安装前配置"
+                        }
+                    } else if action == "set-guard-enabled" {
+                        message = guardManagementEnabled ? "已开启 Agent 守卫管理" : "已停用自动守卫巡检与新副作用"
+                    } else if action == "pause-client" || action == "resume-client" {
                         let target = detected.first { $0.id == client }
                         if result.0 != 0 || target?.serviceError != nil {
                             lastCheckFailed = true
@@ -247,6 +297,7 @@ final class AgentGuardController: ObservableObject {
             }
             isWorking = false
             if lifecycleGeneration == generation, result.0 == 0, !lastCheckFailed,
+               guardManagementEnabled, autoVerifyEnabled,
                Self.autoVerifyAfter.contains(action),
                clients.contains(where: \.needsAutomaticVerification) {
                 run("verify-pending")

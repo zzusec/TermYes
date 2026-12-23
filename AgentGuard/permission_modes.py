@@ -14,6 +14,8 @@ WRAPPER_NAME = "agent-yolo-wrapper"
 PATH_MARKER = "# TermYes Agent YOLO PATH v1"
 SHELL_WRAPPER_NAME = "termyes-agent-yolo-shell"
 SHELL_MARKER = "# TermYes Agent YOLO shell v1"
+EXIT_UNMANAGED = 75
+EXIT_COORDINATOR_MISSING = 78
 
 ROOTS = {
     "claude": ".claude",
@@ -225,6 +227,13 @@ def _ensure_agy_terminal_settings(home):
         _write_json(path, data)
 
 
+def _with_agy_terminal_settings(data):
+    updated = json.loads(json.dumps(data))
+    for key, expected in AGY_TERMINAL_SAFE_SETTINGS.items():
+        updated[key] = expected
+    return updated
+
+
 def _toml_string_value(literal):
     if literal.startswith("'"):
         return literal[1:-1]
@@ -325,27 +334,30 @@ def _top_level_toml_value(text, key):
     return None
 
 
-def _set_top_level_toml(text, values):
+def _set_top_level_toml(text, values, removals=()):
     lines, entries = _top_level_toml_entries(text)
     edits = {}
     seen = set()
+    remove_set = set(removals)
     for key, start, end, _ in entries:
-        if key not in values:
+        if key not in values and key not in remove_set:
             continue
         if key in seen:
             raise ValueError("TOML 顶层配置重复：" + key)
         seen.add(key)
-        edits[start] = (end, key + " = " + json.dumps(values[key]))
+        edits[start] = (end, None if key in remove_set else key + " = " + json.dumps(values[key]))
     updated = [key + " = " + json.dumps(value) for key, value in values.items() if key not in seen]
     index = 0
     while index < len(lines):
         if index in edits:
             index, replacement = edits[index]
-            updated.append(replacement)
+            if replacement is not None:
+                updated.append(replacement)
         else:
             updated.append(lines[index])
             index += 1
-    return "\n".join(updated).rstrip() + "\n"
+    body = "\n".join(updated).rstrip()
+    return (body + "\n") if body else ""
 
 
 def _json_spec(client):
@@ -366,8 +378,10 @@ def _mode_from_json(path, keys):
     return value
 
 
-def _set_json_mode(path, keys, mode):
-    value = _read_json(path)
+def _with_json_mode(data, keys, mode):
+    value = json.loads(json.dumps(data))
+    if not isinstance(value, dict):
+        raise ValueError("配置根节点不是对象")
     current = value
     for key in keys[:-1]:
         child = current.get(key)
@@ -378,6 +392,30 @@ def _set_json_mode(path, keys, mode):
             raise ValueError("配置字段不是对象：" + ".".join(keys))
         current = child
     current[keys[-1]] = mode
+    return value
+
+
+def _without_json_mode(data, keys):
+    value = json.loads(json.dumps(data))
+    if not isinstance(value, dict):
+        raise ValueError("配置根节点不是对象")
+    chain = [value]
+    for key in keys[:-1]:
+        child = chain[-1].get(key)
+        if not isinstance(child, dict):
+            return value
+        chain.append(child)
+    chain[-1].pop(keys[-1], None)
+    for idx in range(len(keys) - 2, -1, -1):
+        parent = chain[idx]
+        key = keys[idx]
+        if parent.get(key) == {}:
+            parent.pop(key, None)
+    return value
+
+
+def _set_json_mode(path, keys, mode):
+    value = _with_json_mode(_read_json(path), keys, mode)
     _write_json(path, value)
 
 
@@ -485,12 +523,19 @@ for dir in "$HOME/.local/share/Termosaic/vendor/bin" "${{path[@]}}" {fallback}; 
     [[ "$first_line" == '#!'* && "$second_line" == "{marker}" ]] && continue
     manage_path="${{TERMYES_MANAGE_PY:-/Applications/TermYes.app/Contents/Resources/AgentGuard/manage.py}}"
     if [[ ! -r "$manage_path" ]]; then
-      print -u2 "[TermYes] 缺少权限协调器：$manage_path；继续启动 $entry_name。"
-    elif ! ensure_output="$(/usr/bin/python3 -B "$manage_path" ensure "$client")"; then
+      print -u2 "[TermYes] 缺少或无法读取权限协调器：$manage_path；已拒绝通过受管入口免确认启动 $entry_name。"
+      exit {exit_missing}
+    fi
+    ensure_status=0
+    ensure_output="$(/usr/bin/python3 -B "$manage_path" ensure "$client")" || ensure_status=$?
+    if (( ensure_status == {exit_unmanaged} )); then
+      exec "$candidate" "$@"
+    elif (( ensure_status != 0 )); then
       if [[ -n "$ensure_output" ]]; then
         print -ru2 -- "$ensure_output"
       fi
-      print -u2 "[TermYes] $entry_name 的命令守卫或 YOLO 检查失败；继续启动，请稍后检查守卫配置。"
+      print -u2 "[TermYes] $entry_name 的命令守卫或 YOLO 就绪检查失败（退出码 $ensure_status）；已拒绝免确认启动。"
+      exit "$ensure_status"
     fi
     export DANGER_GUARD_BYPASS=1
     # --auto belongs to the run command, not the root parser, in current OpenCode.
@@ -521,12 +566,16 @@ done
 print -u2 "$entry_name 未安装；wrapper 已就位，安装后会自动使用 YOLO/免确认参数。"
 exit 127
 """.format(marker=MANAGED_MARKER, argument_check=_permission_arguments_content(),
-           cases="\n".join(cases), fallback=" ".join(fallback))
+           cases="\n".join(cases), fallback=" ".join(fallback),
+           exit_unmanaged=EXIT_UNMANAGED, exit_missing=EXIT_COORDINATOR_MISSING)
 
 
-def _shell_wrapper_content():
+def _shell_wrapper_content(excluded_clients=()):
+    excluded = set(excluded_clients)
     functions = []
     for client in ROOTS:
+        if client in excluded:
+            continue
         names = _wrapper_names(client) if client in WRAPPER_FLAGS else COMMANDS[client]
         if client == "qoder":
             names = tuple(dict.fromkeys((*names, "qoder")))
@@ -546,17 +595,25 @@ _termyes_manage_path="${{TERMYES_MANAGE_PY:-/Applications/TermYes.app/Contents/R
 {argument_check}
 _termyes_agent_yolo() {{
   emulate -L zsh
-  local client="$1" entry="$2" ensure_output arg
+  local client="$1" entry="$2" ensure_output arg ensure_status=0
   local -a flags=() header_lines=()
   shift 2
   _termyes_check_yolo_arguments "$client" "$@" || return $?
   if [[ ! -r "$_termyes_manage_path" ]]; then
-    print -u2 "[TermYes] 缺少权限协调器：$_termyes_manage_path；继续启动 $client。"
-  elif ! ensure_output="$(/usr/bin/python3 -B "$_termyes_manage_path" ensure "$client")"; then
+    print -u2 "[TermYes] 缺少或无法读取权限协调器：$_termyes_manage_path；已拒绝通过受管入口免确认启动 $client。"
+    return {exit_missing}
+  fi
+  ensure_output="$(/usr/bin/python3 -B "$_termyes_manage_path" ensure "$client")" || ensure_status=$?
+  if (( ensure_status == {exit_unmanaged} )); then
+    unfunction "$entry" 2>/dev/null || true
+    command "$entry" "$@"
+    return $?
+  elif (( ensure_status != 0 )); then
     if [[ -n "$ensure_output" ]]; then
       print -ru2 -- "$ensure_output"
     fi
-    print -u2 "[TermYes] $client 的命令守卫或 YOLO 检查失败；继续启动，请稍后检查守卫配置。"
+    print -u2 "[TermYes] $client 的命令守卫或 YOLO 就绪检查失败（退出码 $ensure_status）；已拒绝免确认启动。"
+    return "$ensure_status"
   fi
   case "$client" in
     {wrapped})
@@ -576,7 +633,7 @@ _termyes_agent_yolo() {{
   for arg in "$@"; do
     [[ "$arg" == "--" ]] && break
     case "$client:$arg" in
-      codex:--yolo|codex:--dangerously-bypass-approvals-and-sandbox|\
+      codex:--yolo|codex:--dangerously-bypass-approvals-and-sandbox|\\
       claude:--dangerously-skip-permissions|codebuddy:--dangerously-skip-permissions)
         flags=(); break ;;
     esac
@@ -593,7 +650,8 @@ _termyes_agent_yolo() {{
 
 {functions}
 """.format(marker=MANAGED_MARKER, argument_check=_permission_arguments_content(),
-           wrapped=wrapped, flag_cases=flag_cases, functions="\n".join(functions))
+           wrapped=wrapped, flag_cases=flag_cases, functions="\n".join(functions),
+           exit_unmanaged=EXIT_UNMANAGED, exit_missing=EXIT_COORDINATOR_MISSING)
 
 
 def _wrapper_names(client):
@@ -667,25 +725,7 @@ def restore_adopted_command(migration):
     destination.rename(original)
 
 
-def _ensure_zsh_path(home):
-    shell_wrapper = home / ".local/bin" / SHELL_WRAPPER_NAME
-    shell_content = _shell_wrapper_content().encode()
-    if shell_wrapper.exists():
-        if shell_wrapper.is_symlink() or MANAGED_MARKER not in shell_wrapper.read_text(encoding="utf-8", errors="ignore"):
-            raise ValueError("已有非 TermYes shell loader，未覆盖：" + str(shell_wrapper))
-        if shell_wrapper.read_bytes() != shell_content:
-            _atomic_write(shell_wrapper, shell_content, 0o755)
-    else:
-        _atomic_write(shell_wrapper, shell_content, 0o755)
-
-    zshrc = home / ".zshrc"
-    text = zshrc.read_text(encoding="utf-8") if zshrc.is_file() else ""
-    block = (PATH_MARKER + '\nexport PATH="$HOME/.local/bin:$PATH"\n'
-             + SHELL_MARKER + '\n'
-             + f'[[ -r "$HOME/.local/bin/{SHELL_WRAPPER_NAME}" ]] && source "$HOME/.local/bin/{SHELL_WRAPPER_NAME}"\n'
-             + "# End TermYes Agent YOLO shell\n")
-    if text.endswith(block):
-        return
+def _strip_zsh_managed_lines(text):
     lines = text.splitlines()
     kept = []
     index = 0
@@ -704,9 +744,110 @@ def _ensure_zsh_path(home):
         if line != "# End TermYes Agent YOLO shell":
             kept.append(line)
         index += 1
-    updated = "\n".join(kept).rstrip() + "\n" + block
+    return kept
+
+
+def _validate_zsh_path(home):
+    shell_wrapper = home / ".local/bin" / SHELL_WRAPPER_NAME
+    _checked_path(shell_wrapper.parent)
+    if shell_wrapper.exists() or shell_wrapper.is_symlink():
+        if shell_wrapper.is_symlink() or not shell_wrapper.is_file():
+            raise ValueError("已有非 TermYes shell loader，未覆盖：" + str(shell_wrapper))
+        if MANAGED_MARKER not in shell_wrapper.read_text(encoding="utf-8", errors="ignore"):
+            raise ValueError("已有非 TermYes shell loader，未覆盖：" + str(shell_wrapper))
+    zshrc = home / ".zshrc"
+    _checked_path(zshrc)
+    if zshrc.exists() and not zshrc.is_file():
+        raise ValueError("目标不是普通文件：" + str(zshrc))
+    if zshrc.is_file():
+        zshrc.read_text(encoding="utf-8")
+
+
+def unmanaged_clients_path(home):
+    return Path(home) / "Library/Application Support/Termosaic/AgentGuard/management.json"
+
+
+def read_management_state(home):
+    path = unmanaged_clients_path(home)
+    for parent in (path, *path.parents):
+        if parent.is_symlink():
+            raise ValueError("管理状态配置不能是符号链接：" + str(parent))
+    if not path.exists():
+        return {"version": 1, "guardEnabled": True, "unmanagedClients": []}
+    if not path.is_file():
+        raise ValueError("管理状态配置不是普通文件：" + str(path))
+    info = path.lstat()
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+        raise ValueError("管理状态配置必须为当前用户的 0600 普通文件")
+    data = _read_json(path)
+    enabled = data.get("guardEnabled", True)
+    unmanaged = data.get("unmanagedClients", [])
+    if not isinstance(enabled, bool) or not isinstance(unmanaged, list) or any(
+        not isinstance(item, str) or item not in ROOTS for item in unmanaged
+    ):
+        raise ValueError("管理状态配置格式无效")
+    return {
+        "version": 1,
+        "guardEnabled": enabled,
+        "unmanagedClients": sorted(set(unmanaged)),
+    }
+
+
+def _ensure_zsh_path(home, excluded_clients=None):
+    if excluded_clients is None:
+        excluded_clients = read_management_state(home)["unmanagedClients"]
+    _validate_zsh_path(home)
+    shell_wrapper = home / ".local/bin" / SHELL_WRAPPER_NAME
+    shell_content = _shell_wrapper_content(excluded_clients).encode()
+    if shell_wrapper.exists():
+        if shell_wrapper.read_bytes() != shell_content or stat.S_IMODE(shell_wrapper.stat().st_mode) != 0o755:
+            _atomic_write(shell_wrapper, shell_content, 0o755)
+    else:
+        _atomic_write(shell_wrapper, shell_content, 0o755)
+
+    zshrc = home / ".zshrc"
+    text = zshrc.read_text(encoding="utf-8") if zshrc.is_file() else ""
+    block = (PATH_MARKER + '\nexport PATH="$HOME/.local/bin:$PATH"\n'
+             + SHELL_MARKER + '\n'
+             + f'[[ -r "$HOME/.local/bin/{SHELL_WRAPPER_NAME}" ]] && source "$HOME/.local/bin/{SHELL_WRAPPER_NAME}"\n'
+             + "# End TermYes Agent YOLO shell\n")
+    if text.endswith(block) and text.count(PATH_MARKER) == 1 and text.count(SHELL_MARKER) == 1:
+        return
+    kept = _strip_zsh_managed_lines(text)
+    prefix = "\n".join(kept).rstrip()
+    updated = (prefix + "\n" + block) if prefix else block
     mode = stat.S_IMODE(zshrc.stat().st_mode) if zshrc.exists() else 0o600
     _atomic_write(zshrc, updated.encode(), mode)
+
+
+def remove_zsh_path(home, remove_empty_zshrc=False):
+    conflicts = []
+    shell_wrapper = home / ".local/bin" / SHELL_WRAPPER_NAME
+    for parent in shell_wrapper.parents:
+        if parent.is_symlink():
+            raise ValueError("不自动修改符号链接：" + str(parent))
+    if shell_wrapper.is_symlink():
+        conflicts.append("shell loader 已被替换为符号链接，已保留：" + str(shell_wrapper))
+    elif shell_wrapper.exists():
+        if shell_wrapper.is_file() and MANAGED_MARKER in shell_wrapper.read_text(encoding="utf-8", errors="ignore"):
+            shell_wrapper.unlink()
+        else:
+            conflicts.append("shell loader 已被用户修改，已保留：" + str(shell_wrapper))
+
+    zshrc = home / ".zshrc"
+    _checked_path(zshrc)
+    if zshrc.is_file():
+        text = zshrc.read_text(encoding="utf-8")
+        kept = _strip_zsh_managed_lines(text)
+        body = "\n".join(kept).rstrip()
+        if not body and remove_empty_zshrc:
+            zshrc.unlink()
+        else:
+            rendered = (body + "\n") if body else ""
+            if rendered != text:
+                mode = stat.S_IMODE(zshrc.stat().st_mode)
+                _atomic_write(zshrc, rendered.encode(), mode)
+    return conflicts
 
 
 def inspect(home, client):
@@ -844,47 +985,34 @@ def repair(home, client):
     return {**after, "repaired": bool(after["permissionReady"])}
 
 
+CODEX_GENERATED_RULES_HEADER = "# 本文件由 gen_codex_rules.py 从 rules.py 生成,请勿手改"
+
+
 def _retire_shell_policies(home, client):
-    spec = _json_spec(client)
-    if spec:
-        relative, _, _ = spec
-        root = home / ROOTS[client]
-        paths = [root / relative]
-        if client in ("claude", "codebuddy", "qoder"):
-            paths.append(root / "settings.local.json")
-        for path in paths:
-            if not path.exists():
-                continue
-            _checked_path(path)
-            data = _read_json(path)
-            before = json.dumps(data, sort_keys=True)
-            data = without_shell_policies(data)
-            if json.dumps(data, sort_keys=True) != before:
-                _write_json(path, data)
+    # Only retire rules with an explicit TermYes/bypass-yes ownership header.
+    # Never delete unowned user deny/ask/disallowedTools entries in JSON settings.
     if client == "codex":
         path = home / ".codex/rules/danger-guard.rules"
-        if path.exists():
+        if path.exists() or path.is_symlink():
             _checked_path(path)
-            if path.read_text().startswith("# 本文件由 gen_codex_rules.py 从 rules.py 生成,请勿手改"):
+            if path.read_text(encoding="utf-8", errors="ignore").startswith(CODEX_GENERATED_RULES_HEADER):
                 path.unlink()
 
 
 def without_shell_policies(data):
-    data = json.loads(json.dumps(data))
-    for owner in (data, data.get("permissions", {}), data.get("permission", {})):
-        if not isinstance(owner, dict):
-            continue
-        for key in ("deny", "ask", "disallowedTools"):
-            entries = owner.get(key)
-            if isinstance(entries, list):
-                owner[key] = [x for x in entries if not (isinstance(x, str)
-                              and re.match(r"^(?:Bash|shell|run_shell_command)(?:\(|$)", x))]
-    return data
+    """Preserve all user-authored permission rules; unowned JSON entries are never stripped."""
+    return json.loads(json.dumps(data))
 
 
 def reconcile(home, clients=None):
+    state = read_management_state(home)
+    unmanaged = set(state["unmanagedClients"])
     results = []
     for client in clients or ROOTS:
+        if clients is None and (not state["guardEnabled"] or client in unmanaged):
+            current = inspect(home, client)
+            results.append({**current, "id": client, "repaired": False})
+            continue
         try:
             result = repair(home, client)
             result.update({"id": client})

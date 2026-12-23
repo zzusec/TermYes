@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "rm": {
     "block": ["root", "home", "top_level", "user_home"],
     "warn": ["unknown", "cwd_tree", "home_child", "git_root", "outside_home"],
@@ -26,9 +26,9 @@
     [">\\s*/etc/", "写入 /etc 系统文件"],
     ["\\bcurl\\b[^|]*\\|\\s*(sudo\\s+)?(ba|z)?sh\\b", "curl 管道执行远程脚本"],
     ["\\bwget\\b[^|]*\\|\\s*(sudo\\s+)?(ba|z)?sh\\b", "wget 管道执行远程脚本"],
-    ["\\bgit\\s+push\\b[^;&|\\n]*(--force\\b|--force-with-lease\\b|\\s-f\\b)", "git 强制推送"],
+    ["\\bgit\\s+push\\b[^;&|\\n]*(--force\\b|--force-with-lease\\b|--force-if-includes\\b|\\s-[vqndu]*f[vqndu]*\\b)", "git 强制推送"],
     ["\\bgit\\s+reset\\b[^;&|\\n]*--hard\\b", "git reset --hard 丢弃改动"],
-    ["\\bgit\\s+clean\\b[^;&|\\n]*\\s-\\w*f", "git clean -f 删未跟踪文件"],
+    ["\\bgit\\s+clean\\b[^;&|\\n]*(--force\\b|\\s-\\w*f)", "git clean -f 删未跟踪文件"],
     ["\\bnpm\\s+publish\\b", "npm publish 发布包"],
     ["\\bcrontab\\b[^\\n]*\\s-r\\b", "crontab -r 清空定时任务"],
     ["\\bdocker\\b[^\\n]*\\bprune\\b[^\\n]*(--volumes|--all|\\s-a\\b)", "docker prune 清理(含数据卷/全部)"]

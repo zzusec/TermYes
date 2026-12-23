@@ -73,21 +73,29 @@ class StrictPolicyTests(unittest.TestCase):
         manage.uninstall(self.home, "codebuddy")
         self.assertFalse(policy.exists())
 
-    def test_native_shell_denies_retire_without_touching_file_permissions(self):
+    def test_user_shell_denies_and_asks_are_preserved_across_install_and_uninstall(self):
         for client in ("claude", "codebuddy", "zcode"):
-            _, config, _, _ = self.install(client)
-            current = json.loads(config.read_bytes())
-            owner = current.setdefault("permission" if client == "zcode" else "permissions", {})
-            key = "disallowedTools" if client == "zcode" else "deny"
-            owner[key] = ["Bash(rm -rf *)", "Edit(~/.ssh/**)"]
-            config.write_bytes(manage.json_bytes(current))
+            command = self.bin / modes.COMMANDS[client][0]
+            command.write_text("#!/bin/sh\nexit 0\n")
+            command.chmod(0o755)
+            _, config, _, _ = manage.locations(self.home, client)
+            config.parent.mkdir(parents=True, exist_ok=True)
+            perm_key = "permission" if client == "zcode" else "permissions"
+            deny_key = "disallowedTools" if client == "zcode" else "deny"
+            original = {perm_key: {deny_key: ["Bash(ssh *)", "Edit(~/.ssh/**)"]}}
+            if client != "zcode":
+                original[perm_key]["ask"] = ["Bash(curl *)"]
+            config.write_bytes(manage.json_bytes(original))
             manage.install(self.home, client)
             installed = json.loads(config.read_bytes())
-            self.assertEqual(installed["permission" if client == "zcode" else "permissions"][key], ["Edit(~/.ssh/**)"])
+            self.assertEqual(installed[perm_key][deny_key], ["Bash(ssh *)", "Edit(~/.ssh/**)"])
+            if client != "zcode":
+                self.assertEqual(installed[perm_key]["ask"], ["Bash(curl *)"])
             manage.uninstall(self.home, client)
             restored = json.loads(config.read_bytes())
-            self.assertNotIn("Bash(rm -rf *)", json.dumps(restored))
-            self.assertIn("Edit(~/.ssh/**)", json.dumps(restored))
+            self.assertEqual(restored[perm_key][deny_key], ["Bash(ssh *)", "Edit(~/.ssh/**)"])
+            if client != "zcode":
+                self.assertEqual(restored[perm_key]["ask"], ["Bash(curl *)"])
 
     def test_managed_hook_changes_are_still_rejected(self):
         _, config, _, _ = self.install("codebuddy")
@@ -100,11 +108,11 @@ class StrictPolicyTests(unittest.TestCase):
             manage.install(self.home, "codebuddy")
         self.assertEqual(config.read_bytes(), before)
 
-    def test_direct_legacy_uninstall_does_not_restore_old_shell_rules(self):
+    def test_direct_legacy_uninstall_retires_canary_while_preserving_user_shell_rules(self):
         root, config, _, _ = self.install("codebuddy")
         receipt = manage.receipt_path(self.home, "codebuddy")
         record = json.loads(receipt.read_bytes())
-        baseline = {"permissions": {"defaultMode": "bypassPermissions",
+        baseline = {"permissions": {"defaultMode": "default",
                                      "deny": ["Bash(sudo *)", "Edit(~/.ssh/**)"]},
                     "hooks": {"PreToolUse": [{"hooks": [
                         {"command": str(root / "hooks/danger-guard-canary.sh")},
@@ -115,7 +123,7 @@ class StrictPolicyTests(unittest.TestCase):
         receipt.write_bytes(manage.json_bytes(record))
         manage.uninstall(self.home, "codebuddy")
         restored = config.read_text()
-        self.assertNotIn("Bash(sudo *)", restored)
+        self.assertIn("Bash(sudo *)", restored)
         self.assertNotIn("danger-guard-canary.sh", restored)
         self.assertIn("Edit(~/.ssh/**)", restored)
         self.assertIn("echo user-hook", restored)

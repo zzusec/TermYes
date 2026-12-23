@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 SOURCE = Path(__file__).resolve().parents[1] / "AgentGuard"
 
@@ -45,12 +46,22 @@ class ContinueTaskTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         return json.loads((self.results / "claude.json").read_text()), result
 
-    def test_success_runs_cli_and_forwards_actual_reply(self):
+    def test_success_runs_cli_forwards_and_persists_actual_reply(self):
         record, result = self.run_helper("import sys\nprint('实际模型回复')\nprint('diagnostic', file=sys.stderr)\n")
-        self.assertEqual(record, {"code": 0, "hasReply": True, "detail": None})
+        self.assertEqual(record["code"], 0)
+        self.assertTrue(record["hasReply"])
+        self.assertIsNone(record["detail"])
+        self.assertEqual(record["reply"], "实际模型回复")
+        self.assertEqual(record["errorOutput"], "diagnostic")
+        self.assertEqual(record["cwd"], str(self.home))
         self.assertIn("实际模型回复".encode(), result.stdout)
         self.assertIn(b"diagnostic", result.stderr)
         self.assertEqual((self.results / "claude.json").stat().st_mode & 0o777, 0o600)
+        saved = self.home / "Library/Application Support/Termosaic/ContinueResults/claude.json"
+        self.assertTrue(saved.is_file())
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(saved.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(json.loads(saved.read_text())["reply"], "实际模型回复")
 
     def test_nonzero_exit_is_not_hidden_by_stdout(self):
         record, result = self.run_helper("import sys\nprint('partial reply')\nprint('auth failed', file=sys.stderr)\nsys.exit(7)\n")
@@ -127,6 +138,75 @@ class ContinueTaskTests(unittest.TestCase):
         self.assertEqual(record["code"], 1)
         self.assertFalse(record["hasReply"])
         self.assertIn("guard rejected", record["detail"])
+
+    def test_large_output_is_bounded_in_saved_receipt_while_streaming(self):
+        record, _ = self.run_helper("import sys\nsys.stdout.write('A' * 200000)\n")
+        self.assertEqual(record["code"], 0)
+        self.assertTrue(record["hasReply"])
+        self.assertLessEqual(len(record["reply"].encode("utf-8")), 66000)
+        self.assertIn("已截断", record["reply"])
+
+    def test_codex_session_selection_across_projects_moved_and_deleted(self):
+        sys.path.insert(0, str(SOURCE))
+        import continue_task as helper
+        codex_cli = self.bin / "codex"
+        codex_cli.write_text(
+            "#!" + sys.executable + "\n"
+            "import json, os, sys\n"
+            "print(json.dumps({'cwd': os.getcwd(), 'argv': sys.argv[1:]}))\n"
+        )
+        codex_cli.chmod(0o700)
+        self.manager.write_text("import sys\nassert sys.argv[1:] == ['ensure', 'codex']\n")
+
+        with mock.patch.object(helper.permission_modes, "launcher_path", return_value=codex_cli):
+            # 1. Empty HOME with no Codex sessions fails visibly instead of running blind --last in HOME.
+            empty_res = helper.continue_task("codex", self.results, self.home, self.manager)
+            self.assertNotEqual(empty_res["code"], 0)
+            self.assertIn("未找到可恢复的 Codex 会话", empty_res["detail"])
+
+            # 2. Two projects: selects newest project session and runs in its project cwd with explicit sessionId.
+            proj_a = self.home / "work/project-a"
+            proj_b = self.home / "work/project-b"
+            proj_a.mkdir(parents=True)
+            proj_b.mkdir(parents=True)
+            sessions_dir = self.home / ".codex/sessions/2026/12/23"
+            sessions_dir.mkdir(parents=True)
+            roll_a = sessions_dir / "rollout-a.jsonl"
+            roll_b = sessions_dir / "rollout-b.jsonl"
+            roll_a.write_text(json.dumps({"type": "session_meta", "payload": {"id": "sess-aaa", "cwd": str(proj_a)}}) + "\n")
+            os.utime(roll_a, (1000, 1000))
+            roll_b.write_text(json.dumps({"type": "session_meta", "payload": {"id": "sess-bbb", "cwd": str(proj_b)}}) + "\n")
+            os.utime(roll_b, (2000, 2000))
+
+            res_latest = helper.continue_task("codex", self.results, self.home, self.manager)
+            self.assertEqual(res_latest["code"], 0, res_latest["detail"])
+            self.assertEqual(res_latest["sessionId"], "sess-bbb")
+            self.assertEqual(res_latest["cwd"], str(proj_b))
+            invoked = json.loads(res_latest["reply"])
+            self.assertEqual(Path(invoked["cwd"]).resolve(), proj_b.resolve())
+            self.assertIn("sess-bbb", invoked["argv"])
+            self.assertNotIn("--last", invoked["argv"])
+
+            # 3. Explicitly pinned session overrides newer session in another project.
+            helper.set_continue_target(self.home, "codex", session_id="sess-aaa", cwd=str(proj_a))
+            res_pinned = helper.continue_task("codex", self.results, self.home, self.manager)
+            self.assertEqual(res_pinned["code"], 0, res_pinned["detail"])
+            self.assertEqual(res_pinned["sessionId"], "sess-aaa")
+            self.assertEqual(res_pinned["cwd"], str(proj_a))
+
+            # 4. Deleted pinned session fails visibly and never resumes sess-bbb.
+            roll_a.unlink()
+            res_deleted = helper.continue_task("codex", self.results, self.home, self.manager)
+            self.assertNotEqual(res_deleted["code"], 0)
+            self.assertIn("不存在或已删除", res_deleted["detail"])
+            helper.set_continue_target(self.home, "codex", session_id=None, cwd=None)
+
+            # 5. Moved project directory fails visibly instead of falling back to HOME.
+            moved = self.home / "work/project-b-moved"
+            proj_b.rename(moved)
+            res_moved = helper.continue_task("codex", self.results, self.home, self.manager)
+            self.assertNotEqual(res_moved["code"], 0)
+            self.assertIn("不存在或已移动", res_moved["detail"])
 
 
 if __name__ == "__main__":

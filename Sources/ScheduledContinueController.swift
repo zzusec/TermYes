@@ -11,6 +11,9 @@ final class ScheduledContinueController: NSObject, ObservableObject {
     @Published private(set) var nextContinueDate: Date?
     @Published private(set) var lastContinueStatus: String?
     @Published private(set) var lastContinueDetail: String?
+    @Published private(set) var lastContinueReport: String?
+
+    nonisolated private static let savedResultRetention: TimeInterval = 7 * 24 * 60 * 60
 
     private var windowTimer: Timer?
     private var windowAnchor: Date?
@@ -51,6 +54,7 @@ final class ScheduledContinueController: NSObject, ObservableObject {
         ))
         windowAnchor = defaults.object(forKey: "autoContinueWindowAnchorDate") as? Date
         super.init()
+        lastContinueReport = Self.loadSavedReport(home: home)
     }
 
     func start() {
@@ -182,15 +186,15 @@ final class ScheduledContinueController: NSObject, ObservableObject {
             let launched = ready.filter { agent in
                 !windowFailures.contains { $0.hasPrefix(agent.rawValue + "：") }
             }
-            let results = await withTaskGroup(of: (ContinueAgent, String?).self) { group in
+            let results = await withTaskGroup(of: (ContinueAgent, String?, String).self) { group in
                 for agent in launched {
                     group.addTask {
-                        let failure = Self.awaitWindowContinue(agent, resultDirectory: resultDirectory.path)
+                        let outcome = Self.awaitWindowContinueOutcome(agent, resultDirectory: resultDirectory.path, home: home)
                         await self.closeAgentWindow(agent)
-                        return (agent, failure)
+                        return (agent, outcome.failure, outcome.reportSection)
                     }
                 }
-                var results: [(ContinueAgent, String?)] = []
+                var results: [(ContinueAgent, String?, String)] = []
                 for await result in group { results.append(result) }
                 return results.sorted { $0.0.rawValue < $1.0.rawValue }
             }
@@ -205,6 +209,20 @@ final class ScheduledContinueController: NSObject, ObservableObject {
             lastContinueStatus = failures.isEmpty
                 ? "继续请求成功（\(successCount)/\(selectedAgents.count)）"
                 : "继续请求 \(successCount)/\(selectedAgents.count)，\(failures.count) 项失败"
+            var reportSections = results.map(\.2).filter { !$0.isEmpty }
+            for check in checks {
+                if let err = check.1 {
+                    reportSections.append("[\(check.0.rawValue)] 前置检查失败：\(err)")
+                }
+            }
+            for winFail in windowFailures {
+                reportSections.append("[窗口] \(winFail)")
+            }
+            if !reportSections.isEmpty {
+                lastContinueReport = reportSections.joined(separator: "\n\n────────\n\n")
+            } else if let persisted = Self.loadSavedReport(home: home) {
+                lastContinueReport = persisted
+            }
         }
     }
 
@@ -215,10 +233,148 @@ final class ScheduledContinueController: NSObject, ObservableObject {
         return result.code == 0 ? nil : "守卫检查失败（\(result.code)）：\(result.detail ?? "无错误输出")"
     }
 
-    private struct ContinueResult: Decodable {
+    private struct ContinueResult: Codable {
         let code: Int
         let hasReply: Bool
         let detail: String?
+        let reply: String?
+        let errorOutput: String?
+        let cwd: String?
+        let sessionId: String?
+        let recordedAt: String?
+    }
+
+    func clearSavedContinueResults() {
+        let directory = Self.savedResultsDirectory(home: home)
+        if let items = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            for item in items where item.pathExtension == "json" {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
+        lastContinueReport = nil
+    }
+
+    func refreshSavedContinueResults() {
+        lastContinueReport = Self.loadSavedReport(home: home)
+    }
+
+    nonisolated private static func savedResultsDirectory(home: String) -> URL {
+        URL(fileURLWithPath: home)
+            .appendingPathComponent("Library/Application Support/Termosaic/ContinueResults", isDirectory: true)
+    }
+
+    nonisolated private static func formatResultSection(_ agent: ContinueAgent, _ result: ContinueResult) -> String {
+        var header = "[\(agent.rawValue)] 状态：" + (result.code == 0 && result.hasReply ? "成功" : "失败（退出码 \(result.code)）")
+        if let stamp = result.recordedAt, !stamp.isEmpty {
+            header += " · \(stamp)"
+        }
+        if let session = result.sessionId, !session.isEmpty {
+            header += "\n会话 ID：\(session)"
+        }
+        if let cwd = result.cwd, !cwd.isEmpty {
+            header += "\n工作目录：\(cwd)"
+        }
+        if let detail = result.detail, !detail.isEmpty {
+            header += "\n诊断信息：\(detail)"
+        }
+        if let reply = result.reply, !reply.isEmpty {
+            header += "\n\n回复内容：\n\(reply)"
+        }
+        if let errorOut = result.errorOutput, !errorOut.isEmpty, errorOut != result.detail {
+            header += "\n\n标准错误：\n\(errorOut)"
+        }
+        return header
+    }
+
+    nonisolated private static func persistSavedResult(_ agent: ContinueAgent, _ result: ContinueResult, home: String) {
+        let fm = FileManager.default
+        let dir = savedResultsDirectory(home: home)
+        do {
+            var isSymlink = false
+            if let values = try? dir.resourceValues(forKeys: [.isSymbolicLinkKey]), values.isSymbolicLink == true {
+                isSymlink = true
+            }
+            guard !isSymlink else { return }
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            pruneSavedResults(in: dir)
+            let target = dir.appendingPathComponent(agent.rawValue + ".json")
+            if !fm.fileExists(atPath: target.path) {
+                let temp = dir.appendingPathComponent(".\(agent.rawValue).\(UUID().uuidString).tmp")
+                let encoded = try JSONEncoder().encode(result)
+                guard fm.createFile(atPath: temp.path, contents: encoded, attributes: [.posixPermissions: 0o600]) else { return }
+                _ = try? fm.replaceItemAt(target, withItemAt: temp)
+                try? fm.removeItem(at: temp)
+            }
+        } catch {
+            // Best-effort mirror when continue_task.py did not already write the saved file.
+        }
+    }
+
+    nonisolated private static func pruneSavedResults(in directory: URL) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey]) else {
+            return
+        }
+        let cutoff = Date().addingTimeInterval(-savedResultRetention)
+        for item in items where item.pathExtension == "json" {
+            if let attrs = try? fm.attributesOfItem(atPath: item.path),
+               let mtime = attrs[.modificationDate] as? Date,
+               mtime < cutoff {
+                try? fm.removeItem(at: item)
+            }
+        }
+    }
+
+    nonisolated static func loadSavedReport(home: String) -> String? {
+        let fm = FileManager.default
+        let dir = savedResultsDirectory(home: home)
+        guard fm.fileExists(atPath: dir.path) else { return nil }
+        pruneSavedResults(in: dir)
+        var sections: [String] = []
+        for agent in ContinueAgent.allCases {
+            let file = dir.appendingPathComponent(agent.rawValue + ".json")
+            guard let attrs = try? fm.attributesOfItem(atPath: file.path),
+                  (attrs[.type] as? FileAttributeType) == .typeRegular,
+                  let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue,
+                  (mode & 0o777) == 0o600,
+                  let data = try? Data(contentsOf: file),
+                  let decoded = try? JSONDecoder().decode(ContinueResult.self, from: data) else {
+                continue
+            }
+            sections.append(formatResultSection(agent, decoded))
+        }
+        return sections.isEmpty ? nil : sections.joined(separator: "\n\n────────\n\n")
+    }
+
+    nonisolated private static func awaitWindowContinueOutcome(
+        _ agent: ContinueAgent,
+        resultDirectory: String,
+        home: String,
+        timeout: TimeInterval = 165
+    ) -> (failure: String?, reportSection: String) {
+        let path = URL(fileURLWithPath: resultDirectory).appendingPathComponent(agent.rawValue + ".json")
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if FileManager.default.fileExists(atPath: path.path) {
+                do {
+                    let result = try JSONDecoder().decode(ContinueResult.self, from: Data(contentsOf: path))
+                    persistSavedResult(agent, result, home: home)
+                    let section = formatResultSection(agent, result)
+                    if result.code != 0 {
+                        return ("模型请求失败（\(result.code)）：\(result.detail ?? "无错误输出")", section)
+                    }
+                    let failure = result.hasReply ? nil : (result.detail ?? "模型未返回内容")
+                    return (failure, section)
+                } catch {
+                    let msg = "无法读取窗口继续结果：\(error.localizedDescription)"
+                    return (msg, "[\(agent.rawValue)] \(msg)")
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        } while Date() < deadline
+        let timeoutMsg = "窗口继续超时，未取得模型回复"
+        return (timeoutMsg, "[\(agent.rawValue)] \(timeoutMsg)")
     }
 
     nonisolated static func awaitWindowContinue(_ agent: ContinueAgent, resultDirectory: String, timeout: TimeInterval = 165) -> String? {

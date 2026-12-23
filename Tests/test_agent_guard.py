@@ -175,16 +175,22 @@ for client in manage.CLIENTS:
         (runtime / "rules.py").write_bytes(first[runtime / "rules.py"])
         manage.uninstall(home, client)
         check(not (runtime / adapter).exists(), client + " uninstall removes guard runtime")
-        check(permission_modes.inspect(home, client)["permissionReady"],
-              client + " uninstall keeps YOLO mode")
+        if client == "pi":
+            check(permission_modes.inspect(home, client)["permissionReady"],
+                  "pi remains default-unapproved after uninstall")
+        else:
+            check(not permission_modes.inspect(home, client)["permissionReady"],
+                  client + " uninstall restores pre-management permission mode")
+        check(not (home / ".local/bin/termyes-agent-yolo-shell").exists(),
+              client + " uninstall removes shared shell loader when no agent remains managed")
         if client in ("pi", "opencode"):
             old = root / ("extensions" if client == "pi" else "plugin") / (
                 "bypass-yes-guard.ts" if client == "pi" else "bypass-yes-opencode.js"
             )
             check(old.read_bytes() == originals[old], client + " restores original plugin")
         elif config:
-            check(json.loads(config.read_bytes())["custom"]["keep"] == "untouched",
-                  client + " restores pre-hook config while keeping permission mode")
+            check(config.read_bytes() == originals[config],
+                  client + " exact-restores pre-install config bytes")
 
 # Retire only the exact runtime file from a legacy managed receipt.
 LEGACY_REVIEWER = b"# retired TermYes reviewer fixture\n"
@@ -255,8 +261,8 @@ for client in manage.CLIENTS:
                   client + " migrated reinstall is idempotent and never reinstalls reviewer")
             manage.uninstall(home, client)
             check(not receipt.exists() and manage.read_file(retired) == original
-                  and permission_modes.inspect(home, client)["permissionReady"],
-                  client + " migrated uninstall never resurrects managed reviewer and keeps YOLO")
+                  and (client == "pi" or not permission_modes.inspect(home, client)["permissionReady"]),
+                  client + " migrated uninstall never resurrects managed reviewer and restores original permissions")
 
 # Already-ready guards still retire the legacy receipt through repair/ensure entry points.
 for action in ("repair-client", "ensure"):
@@ -298,8 +304,8 @@ for original in (None, USER_REVIEWER):
         manage.uninstall(home, "claude")
         check(not receipt.exists() and manage.read_file(retired) == original,
               "direct legacy uninstall removes managed AI or restores only user's original")
-        check(permission_modes.inspect(home, "claude")["permissionReady"],
-              "direct legacy uninstall keeps YOLO")
+        check(not permission_modes.inspect(home, "claude")["permissionReady"],
+              "direct legacy uninstall restores pre-management permission mode")
 
 # AI content, mode, deletion, links and non-files changed outside TermYes are no longer ours.
 for action in ("install", "uninstall"):
@@ -426,8 +432,8 @@ with tempfile.TemporaryDirectory(prefix="termosaic-merge-") as tmp:
     restored = json.loads(config.read_bytes())
     original_hooks = json.loads(original)["hooks"]
     check(restored["hooks"] == original_hooks, "original hooks restored")
-    check(restored["permissions"]["defaultMode"] == "bypassPermissions",
-          "guard restore keeps Claude YOLO mode")
+    check("permissions" not in restored,
+          "guard restore removes managed Claude YOLO mode when absent before install")
     config.write_text("{broken")
     try:
         manage.install(home, "claude")
@@ -477,8 +483,10 @@ with tempfile.TemporaryDirectory(prefix="termosaic-rollback-") as tmp:
     _, _, runtime, _ = manage.locations(home, "claude")
     check(not runtime.exists() or not any(runtime.iterdir()), "failed guard installation rolled back")
     check(not manage.receipt_path(home, "claude").exists(), "failed installation wrote no receipt")
-    check(permission_modes.inspect(home, "claude")["permissionReady"],
-          "permission repair survives guard rollback")
+    check(not permission_modes.inspect(home, "claude")["permissionReady"],
+          "failed guard installation rolls back permission changes too")
+    check(not (home / ".local/bin/termyes-agent-yolo-shell").exists(),
+          "failed guard installation rolls back shell loader")
 
 # Receipt shape and concurrent CLI mutation must not permit arbitrary file writes.
 with tempfile.TemporaryDirectory(prefix="termosaic-lock-") as tmp:
@@ -564,9 +572,9 @@ with tempfile.TemporaryDirectory(prefix="termosaic-shell-yolo-") as tmp:
         env={**ENV, "HOME": str(home), "PATH": str(home) + ":" + ENV["PATH"],
              "TERMYES_MANAGE_PY": str(fake_manage)}, timeout=5,
     )
-    check(blocked.returncode == 0 and "agent:--dangerously-bypass-approvals-and-sandbox hello" in blocked.stdout
-          and "继续启动" in blocked.stderr,
-          "terminal loader warns and starts Codex with YOLO when repair fails")
+    check(blocked.returncode != 0 and blocked.stdout == ""
+          and "已拒绝免确认启动" in blocked.stderr,
+          "terminal loader refuses YOLO launch when guard check fails")
     check(core.classify("rm -rf /", str(ROOT), bypass=True)[0] == "block",
           "TermYes guard still blocks danger under YOLO")
 
@@ -821,11 +829,11 @@ with tempfile.TemporaryDirectory(prefix="termosaic-claude-provider-switch-") as 
               "Claude repair preserves the replacement provider and reinstalls guard plus YOLO")
         receipt = json.loads(manage.receipt_path(home, "claude").read_bytes())
         before = json.loads(base64.b64decode(receipt["before"][str(config)]["data"]))
-        expected = {**replacement, "permissions": {"defaultMode": "bypassPermissions"}}
-        check(before == expected, "Claude provider replacement becomes the new uninstall baseline with YOLO")
+        expected = dict(replacement)
+        check(before == expected, "Claude provider replacement preserves user baseline without forced YOLO")
         manage.uninstall(home, "claude")
         check(json.loads(config.read_bytes()) == expected and not (runtime / adapter).exists(),
-              "Claude uninstall restores the replacement provider and keeps YOLO")
+              "Claude uninstall restores the replacement provider exactly")
 
 with tempfile.TemporaryDirectory(prefix="termosaic-claude-provider-hot-switch-") as tmp:
     home = Path(tmp).resolve()
@@ -852,9 +860,9 @@ with tempfile.TemporaryDirectory(prefix="termosaic-claude-provider-hot-switch-")
         manage.uninstall(home, "claude")
         restored = json.loads(config.read_bytes())
         check(restored["model"] == "provider-b" and restored["skipDangerousModePermissionPrompt"] is True
-              and "hooks" not in restored and restored["permissions"]["defaultMode"] == "bypassPermissions"
+              and "hooks" not in restored and "permissions" not in restored
               and not (runtime / adapter).exists(),
-              "Claude hot-switch uninstall preserves provider settings without the managed hook")
+              "Claude hot-switch uninstall preserves provider settings and restores pre-management permissions")
 
 with tempfile.TemporaryDirectory(prefix="termosaic-agy-rebase-") as tmp:
     home = Path(tmp).resolve()
@@ -876,9 +884,10 @@ with tempfile.TemporaryDirectory(prefix="termosaic-agy-rebase-") as tmp:
         manage.uninstall(home, "agy")
         restored = json.loads(config.read_bytes())
         check(restored["orca-status"] == current["orca-status"]
-              and "PreToolUse" not in restored.get("bypass-yes", {}),
-              "agy uninstall preserves adopted independent configuration")
-        manage.install(home, "agy")
+              and "PreToolUse" not in restored.get("bypass-yes", {})
+              and cli.is_file() and not cli.is_symlink(),
+              "agy uninstall preserves adopted independent configuration and restores standalone binary")
+        manage.locked_action(home, "agy", "repair")
         tampered = json.loads(config.read_bytes())
         tampered["bypass-yes"]["PreToolUse"][0]["matcher"] = "other_tool"
         config.write_bytes(manage.json_bytes(tampered))
@@ -924,9 +933,9 @@ with tempfile.TemporaryDirectory(prefix="termosaic-wrapper-ensure-") as tmp:
         env={**ENV, "HOME": str(home), "PATH": str(home / ".local/bin") + ":" + str(vendor) + ":/usr/bin:/bin",
              "TERMYES_MANAGE_PY": str(manager)}, timeout=5,
     )
-    check(result.returncode == 0 and "launched:--dangerously-skip-permissions --version" in result.stdout
-          and "继续启动" in result.stderr,
-          "agy wrapper warns and starts with YOLO when guard check fails")
+    check(result.returncode != 0 and result.stdout == ""
+          and "已拒绝免确认启动" in result.stderr,
+          "agy wrapper refuses YOLO launch when guard check fails")
 
 
 
@@ -1399,8 +1408,8 @@ def test_zcode_rebase_preserves_nested_events():
             restored = json.loads(config.read_bytes())
             check(restored["hooks"]["events"] == {"SessionStart": third_party}
                   and restored["hooks"]["enabled"] is True and restored["hooks"]["custom"] == {"keep": True}
-                  and restored["model"] == "user-choice" and restored["permission"]["mode"] == "yolo",
-                  "zcode uninstall retains user events, metadata and YOLO")
+                  and restored["model"] == "user-choice" and "permission" not in restored,
+                  "zcode uninstall retains user events/metadata and restores pre-management permissions")
 
 
 def test_provider_switch_cannot_hide_managed_hook_edits():
@@ -1632,6 +1641,250 @@ def test_raw_mode_and_structured_hooks_never_pollute_tty():
             os.close(master)
 
 
+def test_astra_audit_regressions():
+    # TY-04: Git global flags before dangerous subcommands vs safe git status / printed strings.
+    with tempfile.TemporaryDirectory(prefix="termyes-ty04-git-") as tmp:
+        cwd = str(Path(tmp).resolve() / "project")
+        for dangerous in (
+            "git reset --hard",
+            "git -C /tmp/example reset --hard",
+            "git -C/tmp/example reset --hard",
+            "git --no-pager reset --hard",
+            "git -c color.ui=false push --force",
+            "git -c color.ui=false push -uf origin main",
+            "git -C /tmp/example clean -fd",
+            "git --git-dir=/tmp/repo/.git --work-tree /tmp/repo clean --force",
+            "sh -c 'git -C /tmp/example reset --hard'",
+            "sudo env X=1 git --no-pager -C /tmp/example push -f",
+        ):
+            check(core.classify(dangerous, cwd=cwd)[0] == "block", "TY-04 must block: " + dangerous)
+        for benign in (
+            "git -C /tmp/example status",
+            "git --no-pager log -n 5",
+            'git -c alias.st="reset --hard" status',
+            "printf '%s\\n' 'git -C /tmp/example reset --hard'",
+            "git --version",
+        ):
+            check(core.classify(benign, cwd=cwd)[0] == "safe", "TY-04 must allow: " + benign)
+
+    # TY-05 & TY-06: Intermediate symlinks, leaf symlinks, broken links, and .git file/worktree layouts.
+    with tempfile.TemporaryDirectory(prefix="termyes-ty05-06-paths-") as tmp:
+        root = Path(tmp).resolve()
+        home = root / "home"
+        outside = root / "outside/victim"
+        outside.mkdir(parents=True)
+        project = home / "work/project"
+        sibling_repo = home / "work/sibling-repo"
+        worktree_repo = home / "work/worktree-repo"
+        submodule_repo = home / "work/submodule-repo"
+        separate_repo = home / "work/separate-repo"
+        plain_dir = home / "work/plain-dir"
+        for d in (project / "build", sibling_repo / ".git", worktree_repo / "dist",
+                  submodule_repo, separate_repo, plain_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        (worktree_repo / ".git").write_text("gitdir: ../sibling-repo/.git/worktrees/wt\n")
+        (submodule_repo / ".git").write_text("gitdir: ../.git/modules/sub\n")
+        (separate_repo / ".git").write_text("gitdir: /var/tmp/separate.git\n")
+
+        (project / "link_outside").symlink_to(outside.parent, target_is_directory=True)
+        (project / "link_ancestor").symlink_to(home / "work", target_is_directory=True)
+        (project / "link_etc").symlink_to(Path("/etc"), target_is_directory=True)
+        (project / "link_repo").symlink_to(sibling_repo, target_is_directory=True)
+        (project / "broken_leaf").symlink_to(root / "nonexistent-target")
+
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            cwd = str(project)
+            # Intermediate symlinks escaping to outside home, ancestor, system dir, or git root -> block
+            for cmd in (
+                f"rm -rf {project / 'link_outside/victim'}",
+                f"rm -rf {project / 'link_outside'}/",
+                f"rm -rf {project / 'link_ancestor/project'}",
+                f"rm -rf {project / 'link_ancestor/sibling-repo'}",
+                f"rm -rf {project / 'link_ancestor/worktree-repo'}",
+                f"rm -rf {project / 'link_etc/hosts'}",
+                f"rm -rf {worktree_repo}",
+                f"rm -rf {submodule_repo}",
+                f"rm -rf {separate_repo}",
+                f"rm -rf {sibling_repo}",
+            ):
+                check(core.classify(cmd, cwd=cwd)[0] == "block", "TY-05/06 must block: " + cmd)
+            # Deleting leaf symlink itself, broken leaf symlink, or normal inside-project dirs -> safe
+            for cmd in (
+                f"rm -rf {project / 'link_outside'}",
+                f"rm -rf {project / 'link_repo'}",
+                f"rm -rf {project / 'broken_leaf'}",
+                f"rm -rf {project / 'build'}",
+                f"rm -rf {plain_dir}",
+            ):
+                check(core.classify(cmd, cwd=cwd)[0] == "safe", "TY-05/06 must allow: " + cmd)
+            check(core.classify("rm -rf dist", cwd=str(worktree_repo))[0] == "safe",
+                  "TY-06 allows ordinary subdir cleanup inside a git worktree")
+
+    # TY-01, TY-02, TY-03: Fail-closed launch, full transactional rollback, user rule preservation, multi-agent uninstall.
+    with tempfile.TemporaryDirectory(prefix="termyes-ty01-03-lifecycle-") as tmp:
+        root = Path(tmp).resolve()
+        home = root / "home"
+        tools = root / "tools"
+        home.mkdir()
+        tools.mkdir()
+        for name in ("codex", "claude", "gemini"):
+            exe = tools / name
+            exe.write_text('#!/bin/sh\nprintf "STARTED:%s:%s\\n" "' + name + '" "$*"\n')
+            exe.chmod(0o700)
+
+        with mock.patch.dict(os.environ, {"HOME": str(home), "PATH": str(tools) + ":/usr/bin:/bin"}), \
+                mock.patch.object(permission_modes, "_default_search_dirs", return_value=[tools]), \
+                mock.patch.object(permission_modes, "APP_PATHS", {}):
+            # TY-02: Broken hook JSON in Codex must NOT relax config.toml or leave shell loader / receipt.
+            codex_cfg = home / ".codex/config.toml"
+            codex_cfg.parent.mkdir(parents=True)
+            orig_toml = 'approval_policy = "on-request"\nsandbox_mode = "workspace-write"\n'
+            codex_cfg.write_text(orig_toml)
+            codex_cfg.chmod(0o640)
+            codex_hooks = manage.locations(home, "codex")[1]
+            codex_hooks.write_text("{broken-json")
+            try:
+                manage.install(home, "codex")
+                raise AssertionError("Broken hooks.json must fail install")
+            except ValueError:
+                pass
+            check(codex_cfg.read_text() == orig_toml
+                  and (codex_cfg.stat().st_mode & 0o777) == 0o640
+                  and not manage.receipt_path(home, "codex").exists()
+                  and not (home / ".local/bin/termyes-agent-yolo-shell").exists(),
+                  "TY-02 broken hooks.json leaves config.toml, mode, and shell untouched")
+            codex_hooks.unlink()
+
+            # TY-02: Mid-flight receipt write failure rolls back Codex config.toml too, and retry succeeds.
+            real_raw_write = manage._raw_atomic_write
+            receipt_target = manage.receipt_path(home, "codex")
+            def fail_on_receipt(path, content, mode=0o600):
+                if path == receipt_target:
+                    raise OSError("injected receipt failure")
+                return real_raw_write(path, content, mode)
+            with mock.patch.object(manage, "atomic_write", side_effect=fail_on_receipt):
+                try:
+                    manage.install(home, "codex")
+                    raise AssertionError("Receipt write failure must propagate")
+                except OSError:
+                    pass
+            check(codex_cfg.read_text() == orig_toml
+                  and (codex_cfg.stat().st_mode & 0o777) == 0o640
+                  and not receipt_target.exists()
+                  and not (home / ".local/bin/termyes-agent-yolo-shell").exists(),
+                  "TY-02 receipt write failure rolls back config.toml and shell loader")
+
+            # Retry succeeds cleanly.
+            manage.install(home, "codex")
+            check(permission_modes.inspect(home, "codex")["permissionReady"]
+                  and manage.status(home, ["codex"])[0]["guardReady"],
+                  "TY-02 clean retry after rollback succeeds")
+
+            # TY-03: Install Claude with custom Bash deny/ask rules and pre-existing .zshrc user lines.
+            zshrc = home / ".zshrc"
+            zshrc.write_text("# user custom line\nexport USER_KEEP=1\n" + zshrc.read_text())
+            claude_settings = home / ".claude/settings.json"
+            claude_settings.parent.mkdir(parents=True, exist_ok=True)
+            claude_orig = {
+                "permissions": {
+                    "defaultMode": "default",
+                    "deny": ["Bash(ssh *)", "Read(secret.txt)"],
+                    "ask": ["Bash(curl *)"],
+                }
+            }
+            claude_settings.write_text(json.dumps(claude_orig))
+            claude_settings.chmod(0o600)
+            manage.install(home, "claude")
+            after_install = json.loads(claude_settings.read_text())
+            check(after_install["permissions"]["deny"] == ["Bash(ssh *)", "Read(secret.txt)"]
+                  and after_install["permissions"]["ask"] == ["Bash(curl *)"]
+                  and after_install["permissions"]["defaultMode"] == "bypassPermissions",
+                  "TY-03 preserves user Bash deny/ask rules during install")
+
+            # TY-01: Install lock conflict & tampered guard file cause managed entry to refuse YOLO launch.
+            manage.install(home, "gemini")
+            lock_file = manage.verification_path(home).parent / ".install.lock"
+            (_, _, gem_runtime, _) = manage.locations(home, "gemini")
+            (gem_runtime / "rules.py").write_text("# tampered\n")
+            env_real_mgr = {
+                **ENV, "HOME": str(home),
+                "PATH": str(home / ".local/bin") + ":" + str(tools) + ":/usr/bin:/bin",
+                "TERMYES_MANAGE_PY": str(SOURCE / "manage.py"),
+            }
+            tampered_run = subprocess.run([str(home / ".local/bin/gemini"), "--version"],
+                                          capture_output=True, text=True, env=env_real_mgr, timeout=8)
+            check(tampered_run.returncode != 0 and "STARTED:" not in tampered_run.stdout,
+                  "TY-01 tampered guard blocks managed wrapper from launching Agent")
+            manage.atomic_write(gem_runtime / "rules.py", (SOURCE / "rules.py").read_bytes())
+
+            with lock_file.open("r+") as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                (gem_runtime / "core.py").unlink()
+                locked_run = subprocess.run([str(home / ".local/bin/gemini"), "--version"],
+                                            capture_output=True, text=True, env=env_real_mgr, timeout=8)
+                check(locked_run.returncode != 0 and "STARTED:" not in locked_run.stdout,
+                      "TY-01 lock conflict + missing guard blocks managed wrapper launch")
+            manage.atomic_write(gem_runtime / "core.py", (SOURCE / "core.py").read_bytes())
+            manage.install(home, "gemini")
+            ok_run = subprocess.run([str(home / ".local/bin/gemini"), "--version"],
+                                    capture_output=True, text=True, env=env_real_mgr, timeout=8)
+            check(ok_run.returncode == 0 and "STARTED:gemini:--yolo --version" in ok_run.stdout,
+                  "TY-01 healthy guard passes YOLO flags and exit code")
+
+            # Explicit pause still permits launch while guard config is intact.
+            manage.pause_client(home, "gemini", 15)
+            paused_run = subprocess.run([str(home / ".local/bin/gemini"), "--version"],
+                                        capture_output=True, text=True, env=env_real_mgr, timeout=8)
+            check(paused_run.returncode == 0 and "STARTED:gemini:--yolo --version" in paused_run.stdout,
+                  "TY-01 explicit user pause continues to launch cleanly")
+            manage.resume_client(home, "gemini")
+
+            # TY-03: Uninstall Codex while Claude & Gemini remain managed; verify user conflict preservation too.
+            codex_cfg.write_text('approval_policy = "never"\nsandbox_mode = "read-only"\nmodel = "gpt-5"\n')
+            msg = manage.uninstall(home, "codex")
+            restored_toml = codex_cfg.read_text()
+            check('approval_policy = "on-request"' in restored_toml
+                  and 'sandbox_mode = "read-only"' in restored_toml
+                  and 'model = "gpt-5"' in restored_toml
+                  and "sandbox_mode" in msg,
+                  "TY-03 uninstall reverts unchanged managed keys, preserves user-edited sandbox_mode, and reports conflict")
+            check((home / ".local/bin/termyes-agent-yolo-shell").exists(),
+                  "TY-03 shell loader stays for still-managed Claude & Gemini")
+            # Monitor does NOT auto-reinstall unmanaged Codex, and shell runs Codex natively without YOLO!
+            with mock.patch.object(manage.policy_update, "check"):
+                manage.monitor(home)
+            check(not manage.receipt_path(home, "codex").exists(),
+                  "TY-03 monitor does not reinstall exited Codex")
+            codex_shell_run = subprocess.run(
+                ["/bin/zsh", "-f", "-c", 'source "$HOME/.local/bin/termyes-agent-yolo-shell"; codex --version'],
+                capture_output=True, text=True, env=env_real_mgr, timeout=8,
+            )
+            check(codex_shell_run.returncode == 0
+                  and "--dangerously-bypass-approvals-and-sandbox" not in codex_shell_run.stdout
+                  and "STARTED:codex:--version" in codex_shell_run.stdout,
+                  "TY-03 exited Codex no longer receives YOLO flags in zsh")
+            claude_shell_run = subprocess.run(
+                ["/bin/zsh", "-f", "-c", 'source "$HOME/.local/bin/termyes-agent-yolo-shell"; claude --version'],
+                capture_output=True, text=True, env=env_real_mgr, timeout=8,
+            )
+            check(claude_shell_run.returncode == 0
+                  and "--dangerously-skip-permissions" in claude_shell_run.stdout,
+                  "TY-03 still-managed Claude remains unaffected")
+
+            # Uninstall remaining Claude & Gemini -> removes shell loader while keeping user .zshrc lines & Claude rules.
+            manage.uninstall(home, "gemini")
+            manage.uninstall(home, "claude")
+            restored_claude = json.loads(claude_settings.read_text())
+            check(restored_claude == claude_orig,
+                  "TY-03 Claude uninstall restores exact defaultMode and custom Bash deny/ask rules")
+            check(not (home / ".local/bin/termyes-agent-yolo-shell").exists()
+                  and not (home / ".local/bin/agent-yolo-wrapper").exists(),
+                  "TY-03 removes shared shell loader & wrapper once last managed Agent exits")
+            check("export USER_KEEP=1" in zshrc.read_text()
+                  and permission_modes.SHELL_MARKER not in zshrc.read_text(),
+                  "TY-03 removes only managed block from .zshrc without erasing user lines")
+
+
 for regression in (
         test_concurrent_verification_preserves_other_clients,
         test_probe_timeout_kills_surviving_child,
@@ -1639,7 +1892,8 @@ for regression in (
         test_permission_cli_uses_install_lock,
         test_zcode_rebase_preserves_nested_events,
         test_provider_switch_cannot_hide_managed_hook_edits,
-        test_raw_mode_and_structured_hooks_never_pollute_tty):
+        test_raw_mode_and_structured_hooks_never_pollute_tty,
+        test_astra_audit_regressions):
     regression()
 
 print(f"Agent guard checks passed: {checks}; 13 adapters; real client/YOLO validation NOT performed.")

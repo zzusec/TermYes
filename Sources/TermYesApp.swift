@@ -98,8 +98,12 @@ struct TermYesApp: App {
         agentGuard.clients.filter(\.detected)
     }
 
+    private var managedDetectedAgents: [AgentGuardClient] {
+        detectedAgents.filter(\.isManaged)
+    }
+
     private var configuredAgentCount: Int {
-        detectedAgents.filter(isAgentConfigured).count
+        managedDetectedAgents.filter(isAgentConfigured).count
     }
 
     private func isAgentConfigured(_ client: AgentGuardClient) -> Bool {
@@ -109,6 +113,7 @@ struct TermYesApp: App {
     private var orderedDetectedAgents: [AgentGuardClient] {
         detectedAgents.sorted { left, right in
             func rank(_ client: AgentGuardClient) -> Int {
+                if !client.isManaged { return 4 }
                 if !isAgentConfigured(client) { return 0 }
                 if client.liveStatus == "failed" { return 1 }
                 if client.liveStatus != "passed" { return 2 }
@@ -121,6 +126,7 @@ struct TermYesApp: App {
     }
 
     private func agentStatusText(_ client: AgentGuardClient) -> String {
+        if !client.isManaged { return "已退出管理（原生权限）" }
         if agentGuard.lastCheckFailed { return "本次检查失败，状态未确认" }
         if client.isGuardPaused { return client.pauseDescription }
         if !isAgentConfigured(client) { return "配置待修复" }
@@ -133,6 +139,7 @@ struct TermYesApp: App {
     }
 
     private func agentStatusIcon(_ client: AgentGuardClient) -> String {
+        if !client.isManaged { return "minus.square" }
         if agentGuard.lastCheckFailed { return "exclamationmark.triangle.fill" }
         if client.isGuardPaused { return "pause.circle" }
         if !isAgentConfigured(client) { return "xmark.square" }
@@ -189,23 +196,29 @@ struct TermYesApp: App {
             Text(MenuPresentation.title(agentVersionDetail(client)))
             Text(MenuPresentation.title(agentStatusText(client)))
             Divider()
-            if client.isGuardPaused {
-                Button("恢复守卫") { agentGuard.resume(client) }
+            if !client.isManaged {
+                Button("纳入管理并启用守卫") { agentGuard.repair(client) }
             } else {
-                Button("暂停 15 分钟") { agentGuard.pause(client, minutes: 15) }
-                Button("暂停 1 小时") { agentGuard.pause(client, minutes: 60) }
-            }
-            Divider()
-            Button("实测（模型请求）") {
-                if client.liveStatus == "unsupported" {
-                    showIssue("\(client.name) 尚未实测", detail: client.liveReason ?? "该客户端暂不支持端到端验证，不能标为就绪。")
+                if client.isGuardPaused {
+                    Button("恢复守卫") { agentGuard.resume(client) }
                 } else {
-                    agentGuard.verify(client)
+                    Button("暂停 15 分钟") { agentGuard.pause(client, minutes: 15) }
+                    Button("暂停 1 小时") { agentGuard.pause(client, minutes: 60) }
                 }
-            }
-            .disabled(client.isGuardPaused)
-            if !isAgentConfigured(client) {
-                Button("修复配置") { agentGuard.repair(client) }
+                Divider()
+                Button("实测（模型请求）") {
+                    if client.liveStatus == "unsupported" {
+                        showIssue("\(client.name) 尚未实测", detail: client.liveReason ?? "该客户端暂不支持端到端验证，不能标为就绪。")
+                    } else {
+                        agentGuard.verify(client)
+                    }
+                }
+                .disabled(client.isGuardPaused)
+                if !isAgentConfigured(client) {
+                    Button("修复配置") { agentGuard.repair(client) }
+                }
+                Divider()
+                Button("退出管理并恢复权限") { agentGuard.unmanage(client) }
             }
         } label: {
             Label(MenuPresentation.title(agentVersionText(client)), systemImage: agentStatusIcon(client))
@@ -294,6 +307,13 @@ struct TermYesApp: App {
                 isOn: Binding(
                     get: { watchdog.isMonitoring(windowID) },
                     set: { watchdog.setMonitoring($0, for: windowID) }
+                )
+            )
+            Toggle(
+                "仅提醒（不自动输入）",
+                isOn: Binding(
+                    get: { watchdog.isNotifyOnly(windowID) },
+                    set: { watchdog.setNotifyOnly($0, for: windowID) }
                 )
             )
             watchdogIntervalMenu(for: summary)
@@ -405,9 +425,9 @@ struct TermYesApp: App {
                 Button(agentGuard.isWorking ? "实测中…" : "全部实测（模型请求）") {
                     agentGuard.verifyAll()
                 }
-                .disabled(agentGuard.isWorking || detectedAgents.isEmpty)
-                if configuredAgentCount < detectedAgents.count {
-                    Button(agentGuard.isWorking ? "修复中…" : "修复配置（\(detectedAgents.count - configuredAgentCount)）") {
+                .disabled(agentGuard.isWorking || managedDetectedAgents.isEmpty)
+                if configuredAgentCount < managedDetectedAgents.count {
+                    Button(agentGuard.isWorking ? "修复中…" : "修复配置（\(managedDetectedAgents.count - configuredAgentCount)）") {
                         agentGuard.repairUnready()
                     }
                     .disabled(agentGuard.isWorking)
@@ -417,10 +437,47 @@ struct TermYesApp: App {
                 Divider()
                 agentMenuEntries(orderedDetectedAgents, content: agentMenu)
                 Divider()
+                Menu("设置与继续") {
+                    Toggle("启用后台守卫管理", isOn: Binding(
+                        get: { agentGuard.guardManagementEnabled },
+                        set: { agentGuard.setGuardManagementEnabled($0) }
+                    ))
+                    Toggle("自动实测（会调用模型）", isOn: Binding(
+                        get: { agentGuard.autoVerifyEnabled },
+                        set: { agentGuard.setAutoVerifyEnabled($0) }
+                    ))
+                    Divider()
+                    Button(scheduledContinue.continuing ? "正在继续…" : "立即执行一次继续") {
+                        scheduledContinue.continueNow()
+                    }
+                    .disabled(scheduledContinue.continuing)
+                    if let status = scheduledContinue.lastContinueStatus {
+                        Text(MenuPresentation.title(status))
+                    }
+                    Button("查看最近继续结果…") {
+                        scheduledContinue.refreshSavedContinueResults()
+                        let report = scheduledContinue.lastContinueReport ?? "当前暂无已保存的继续任务结果（结果在本地 0600 私有文件中最多保留 7 天）。"
+                        showIssue("最近继续结果", detail: report, style: .informational)
+                    }
+                    if scheduledContinue.lastContinueReport != nil {
+                        Button("清除已保存继续结果") {
+                            scheduledContinue.clearSavedContinueResults()
+                        }
+                    }
+                }
                 Menu("更新") {
                     Text(MenuPresentation.title("危险清单 v\(agentGuard.clients.first?.policyVersion ?? 0)\(agentGuard.clients.first?.policyError == true ? " · 异常" : "")"))
                     Button("更新清单") { agentGuard.checkPolicy() }
                         .disabled(agentGuard.isWorking)
+                    Divider()
+                    ForEach(AgentAutoUpdateController.AutoUpdateMode.allCases) { updateMode in
+                        Toggle(updateMode.menuTitle, isOn: Binding(
+                            get: { agentAutoUpdate.mode == updateMode },
+                            set: { selected in
+                                if selected { agentAutoUpdate.setMode(updateMode) }
+                            }
+                        ))
+                    }
                     Divider()
                     Button(agentAutoUpdate.isRunning ? "更新中…" : "更新 Agent 与扩展") {
                         agentAutoUpdate.runNow()

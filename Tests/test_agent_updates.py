@@ -546,15 +546,42 @@ class AgentUpdateTests(unittest.TestCase):
             self.assertTrue(latest)
             self.assertTrue(source.startswith("https://"))
 
-    def test_claude_stable_channel_is_preserved(self):
+    def test_claude_stable_and_latest_channels_apply_to_both_native_and_npm(self):
         settings = self.home / ".claude/settings.json"
-        settings.parent.mkdir()
-        settings.write_text('{"autoUpdatesChannel":"stable"}')
-        with patch.object(updates, "fetch_text", return_value="2.1.304") as fetch:
-            latest, source = updates.latest_version("claude", None)
-        self.assertEqual(latest, "2.1.304")
-        self.assertTrue(source.endswith("/stable"))
-        fetch.assert_called_once_with(source)
+        settings.parent.mkdir(exist_ok=True)
+        prefix, binary, _ = self.npm_fixture(client="claude", name="@anthropic-ai/claude-code")
+        installation = {"name": "@anthropic-ai/claude-code", "prefix": prefix}
+
+        for channel, native_ver, npm_ver in (("stable", "2.1.304", "2.1.304"),
+                                             ("latest", "2.1.320", "2.1.320")):
+            settings.write_text(json.dumps({"autoUpdatesChannel": channel}))
+            with patch.object(updates, "fetch_text", return_value=native_ver) as fetch_native:
+                latest, source = updates.latest_version("claude", None)
+            self.assertEqual(latest, native_ver)
+            self.assertTrue(source.endswith("/" + channel))
+            fetch_native.assert_called_once_with(source)
+
+            npm_payload = json.dumps({"name": "@anthropic-ai/claude-code", "version": npm_ver})
+            with patch.object(updates, "fetch_text", return_value=npm_payload) as fetch_npm:
+                npm_latest, npm_source = updates.latest_version("claude", installation)
+            self.assertEqual(npm_latest, npm_ver)
+            self.assertEqual(npm_source, updates.REGISTRY + "/@anthropic-ai%2fclaude-code/" + channel)
+            fetch_npm.assert_called_once_with(npm_source)
+            cmd, reason = updates.update_command("claude", [str(binary)], installation, npm_latest)
+            self.assertEqual(reason, "")
+            self.assertEqual(cmd[-1], "@anthropic-ai/claude-code@" + npm_ver)
+            self.assertIn(str(prefix), cmd)
+
+        # Illegal or unreadable channel settings fail closed without silently falling back to latest.
+        for bad_body in ('{"autoUpdatesChannel":"nightly"}', '{"autoUpdatesChannel":123}', '{broken-json'):
+            settings.write_text(bad_body)
+            with self.assertRaises(ValueError):
+                updates.version_source("claude", installation)
+            with self.assertRaises(ValueError):
+                updates.version_source("claude", None)
+            item = self.check(client="claude", npm_installation={"return_value": installation})
+            self.assertFalse(item["ok"])
+            self.assertEqual(item["status"], "failed")
 
     def test_opencode_two_uses_its_separate_official_channel(self):
         payload = {"version": "2.1.1", "active": True, "metadata": {"package": "@opencode/cli"}}

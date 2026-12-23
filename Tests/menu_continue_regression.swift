@@ -27,7 +27,8 @@ struct MenuContinueRegression {
         shortcutFailures()
         try await scheduledContinue()
         try receiptValidation()
-        print("Menu continue regression tests passed (Terminal scripts, complete layout snapshots/recovery, activation/hide/new/close lifecycle, shortcuts, schedule persistence/cancellation, dedicated-window receipts, explicit schedule reconfirmation/next timer date, fake requests/timeouts).")
+        watchdogTabIdentityIsolation()
+        print("Menu continue regression tests passed (Terminal scripts, complete layout snapshots/recovery, activation/hide/new/close lifecycle, shortcuts, schedule persistence/cancellation, dedicated-window receipts & saved replies, explicit schedule reconfirmation/next timer date, fake requests/timeouts, watchdog TTY isolation).")
     }
 
     @MainActor
@@ -1500,7 +1501,13 @@ struct MenuContinueRegression {
                 // Production helper CLI/environment contracts are tested separately in Python.
                 fakeWindows.append(Task.detached {
                     let execution = ScheduledContinueController.run(root.appendingPathComponent(".local/bin/" + agent.rawValue).path, [], home: root.path)
-                    let record: [String: Any] = ["code": Int(execution.code), "hasReply": execution.hasReply, "detail": execution.detail.map { $0 as Any } ?? NSNull()]
+                    let record: [String: Any] = [
+                        "code": Int(execution.code),
+                        "hasReply": execution.hasReply,
+                        "detail": execution.detail.map { $0 as Any } ?? NSNull(),
+                        "reply": execution.hasReply ? "fake-reply-\(agent.rawValue)" : NSNull(),
+                        "cwd": root.path,
+                    ]
                     do {
                         let data = try JSONSerialization.data(withJSONObject: record)
                         let temporary = directory.appendingPathComponent("." + agent.rawValue + ".writing")
@@ -1522,6 +1529,10 @@ struct MenuContinueRegression {
         controller.continueNow()
         await waitUntil { !controller.continuing }
         expect(controller.lastContinueStatus == "继续请求成功（2/2）" && controller.lastContinueDetail == nil, "Manual continue must consume the two window receipts")
+        expect(controller.lastContinueReport?.contains("fake-reply-claude") == true && controller.lastContinueReport?.contains("fake-reply-codex") == true,
+               "TY-12: Completed continue round must retain actual reply text for post-window viewing")
+        expect(ScheduledContinueController.loadSavedReport(home: root.path)?.contains("fake-reply-claude") == true,
+               "TY-12: Saved 0600 continue report must survive after temporary resultDirectory removal")
         expect(Set(closedAgents) == Set(ContinueAgent.allCases), "Successful Agent windows must close as soon as their receipts arrive")
         expect(closeCalls == 1, "A finished manual continue must close the dedicated windows it opened")
         expect(controller.windowStartMinutes == nil && defaults.object(forKey: "autoContinueWindowAnchorDate") == nil && controller.nextContinueDate == nil && scheduledTimer(controller) == nil, "Manual continue must not enable a timer, advertise a next firing, or create an anchor")
@@ -1659,6 +1670,74 @@ struct MenuContinueRegression {
         let timeout = ScheduledContinueController.run("/usr/bin/python3", ["-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"], home: root.path, timeout: 0.2)
         expect(timeout.code == -1 && timeout.detail?.contains("超时") == true, "A child ignoring SIGTERM must still produce a timeout failure")
         expect(Date().timeIntervalSince(beforeTimeout) < 5, "Timeout escalation must bound the blocking wait")
+    }
+
+    @MainActor
+    static func watchdogTabIdentityIsolation() {
+        var selectedTTY = "/dev/ttys041"
+        var writesToTab: [String] = []
+        var usedUnboundSelectedTabWrite = false
+        let manager = TerminalManager(
+            scriptExecutor: { source in
+                var compileErr: NSDictionary?
+                expect(NSAppleScript(source: source)!.compileAndReturnError(&compileErr),
+                       "Watchdog AppleScript must compile cleanly: \(compileErr?.description ?? source)")
+                if source.contains("return {winName, tabTTY, tabBusy, tabProcs, tabContents}") {
+                    if source.contains("whose tty is") && !source.contains(selectedTTY) {
+                        return (.list(), nil)
+                    }
+                    let list = NSAppleEventDescriptor.list()
+                    list.insert(.init(string: "codex"), at: 1)
+                    list.insert(.init(string: selectedTTY), at: 2)
+                    list.insert(.init(boolean: true), at: 3)
+                    let procs = NSAppleEventDescriptor.list()
+                    procs.insert(.init(string: "codex"), at: 1)
+                    list.insert(procs, at: 4)
+                    list.insert(.init(string: "stream disconnected on \(selectedTTY)"), at: 5)
+                    return (list, nil)
+                }
+                if source.contains("return {\"READY\", tabProcs}") {
+                    if !source.contains("whose tty is \"\(selectedTTY)\"") {
+                        let mismatch = NSAppleEventDescriptor.list()
+                        mismatch.insert(.init(string: "当前窗口已切换到其他标签页，已取消向旧会话发送输入"), at: 1)
+                        mismatch.insert(.list(), at: 2)
+                        return (mismatch, nil)
+                    }
+                    let ok = NSAppleEventDescriptor.list()
+                    ok.insert(.init(string: "READY"), at: 1)
+                    let procs = NSAppleEventDescriptor.list()
+                    procs.insert(.init(string: "codex"), at: 1)
+                    ok.insert(procs, at: 2)
+                    return (ok, nil)
+                }
+                if source.contains("do script ") {
+                    if source.contains("in selected tab of targetWindow") {
+                        usedUnboundSelectedTabWrite = true
+                    }
+                    if !source.contains("whose tty is \"\(selectedTTY)\"") {
+                        return (.init(string: "当前窗口已切换到其他标签页，已取消发送"), nil)
+                    }
+                    writesToTab.append(selectedTTY)
+                    return (.init(string: ""), nil)
+                }
+                return (.init(string: ""), nil)
+            },
+            rendersBadges: false
+        )
+        let obsA = manager.readWatchdogObservation(windowID: 101)
+        expect(obsA?.tty == "/dev/ttys041" && obsA?.target.agentProcess == "codex",
+               "TY-07: Initial read must capture concrete tab TTY and supported Agent identity")
+        // User switches window 101 to Tab B (/dev/ttys042) before sendWatchdogInput runs!
+        selectedTTY = "/dev/ttys042"
+        let err = manager.sendWatchdogInput(target: obsA!.target, text: "重试")
+        expect(err != nil && writesToTab.isEmpty && !usedUnboundSelectedTabWrite,
+               "TY-07: Switching selected tab to B must cancel send without writing to Tab B")
+        expect(manager.readWatchdogObservation(windowID: 101, expectedTTY: "/dev/ttys041") == nil,
+               "TY-07: Bound tab read must return nil when another tab is active")
+        // Switch back to Tab A -> verified target send succeeds on Tab A!
+        selectedTTY = "/dev/ttys041"
+        expect(manager.sendWatchdogInput(target: obsA!.target, text: "重试") == nil && writesToTab == ["/dev/ttys041"],
+               "TY-07: Verified target send writes only to bound Tab A")
     }
 
     @MainActor

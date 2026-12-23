@@ -18,7 +18,8 @@ struct TerminalWatchdogTests {
         testTimerSpinnerNormalization()
         await testPerWindowWatchdogLifecycle()
         await testCustomPerWindowInterval270Seconds()
-        print("Terminal watchdog tests passed (per-window isolation, custom 4m30s intervals, SSE/502 disconnect retry, 1.5s active-reconnect guard, historical-error isolation, 20m stall continue, two-step raw-TUI Enter submit, idle-shell & draft protection, closed-window cleanup).")
+        await testAuditRegressionsTY07ToTY10()
+        print("Terminal watchdog tests passed (per-window & per-TTY/session isolation, custom 4m30s intervals, SSE/502 disconnect retry, 1.5s active-reconnect & read-failure guards, multiline/IME/prompt draft protection, non-Agent silence exclusion, closed-window cleanup).")
     }
 
     static func testIntervalParsingAndFormatting() {
@@ -184,6 +185,26 @@ struct TerminalWatchdogTests {
         """
         expect(TerminalHealthAnalyzer.hasUncommittedUserDraft(in: activeUserDraft),
                "Non-placeholder text sitting in the bottom input prompt must be protected as a user draft")
+        expect(TerminalHealthAnalyzer.hasUncommittedUserDraft(in: "› 第一行草稿\n第二行草稿"),
+               "TY-09: Multiline draft must be detected")
+        expect(TerminalHealthAnalyzer.hasUncommittedUserDraft(in: "❯ 超长折行草稿第一行内容\n折行到第二行的内容"),
+               "TY-09: Soft-wrapped draft must be detected")
+        expect(TerminalHealthAnalyzer.hasUncommittedUserDraft(in: "> 尚未提交的草稿"),
+               "TY-09: '>' prompt draft must be detected")
+        expect(TerminalHealthAnalyzer.hasUncommittedUserDraft(in: "» 尚未提交的草稿"),
+               "TY-09: '»' prompt draft must be detected")
+        expect(TerminalHealthAnalyzer.hasUncommittedUserDraft(in: "› 重试"),
+               "TY-09: User-typed '重试' before send must be protected as a draft")
+        expect(TerminalHealthAnalyzer.hasUncommittedUserDraft(in: "› 继续"),
+               "TY-09: User-typed '继续' before send must be protected as a draft")
+        expect(TerminalHealthAnalyzer.hasUncommittedUserDraft(in: "› \u{001B}[4mni hao\u{001B}[24m"),
+               "TY-09: ANSI underlined IME preedit composition must be protected as a draft")
+        expect(TerminalHealthAnalyzer.canSubmitPendingRecoveryEnter(in: "› 重试", sentCommand: .retry),
+               "TY-09: Pending exact '重试' sent by watchdog may receive trailing Enter")
+        expect(!TerminalHealthAnalyzer.canSubmitPendingRecoveryEnter(in: "› 用户刚刚输入的新草稿", sentCommand: .retry),
+               "TY-09: New user draft must block trailing Enter")
+        expect(!TerminalHealthAnalyzer.canSubmitPendingRecoveryEnter(in: "› 重试 补充内容", sentCommand: .retry),
+               "TY-09: Edited prompt must block trailing Enter")
     }
 
     static func testTimerSpinnerNormalization() {
@@ -436,5 +457,138 @@ struct TerminalWatchdogTests {
         now = now.addingTimeInterval(30)
         await controller.evaluateDueChecks()
         expect(sentInputs == ["重试", ""], "4m30s schedule must trigger at 270s and submit '重试' + Enter: got \(sentInputs)")
+    }
+
+    @MainActor
+    static func testAuditRegressionsTY07ToTY10() async {
+        let start = Date(timeIntervalSince1970: 1_850_000_000)
+        let summary = TerminalWindowSummary(
+            windowID: 201, badgeNumber: 1, badgeLabel: "①",
+            windowName: "codex", isBusy: true, processes: ["login", "-zsh", "codex"]
+        )
+        let errorText = "› 检查任务\n■ stream disconnected before completion\n›"
+
+        // TY-10: Quiet non-Agent processes (sleep, swiftc, ssh, vim, custom stdin reader) never receive auto-recovery.
+        for nonAgent in ["sleep", "swiftc", "ssh", "vim", "my-stdin-reader", "node"] {
+            let obs = TerminalTabObservation(
+                windowID: 201, tty: "/dev/ttys010", sessionID: "100:1",
+                windowName: nonAgent, isBusy: true,
+                processes: ["login", "-zsh", nonAgent],
+                contents: "running a normal quiet job\nConnection refused"
+            )
+            let verdict = TerminalHealthAnalyzer.evaluate(
+                initial: obs, confirmed: obs,
+                now: start.addingTimeInterval(1205),
+                lastProgressAt: start,
+                lastProgressDigest: TerminalHealthAnalyzer.normalizedProgressText(from: obs.contents)
+            )
+            if case .quietNonAgent = verdict {} else {
+                expect(false, "TY-10: Non-Agent '\(nonAgent)' must evaluate to .quietNonAgent, got \(verdict)")
+            }
+        }
+
+        // TY-08a: Confirmation read failure (1.5s read returns nil) must NOT fall back to initial or send anything.
+        var confirmFailReads = 0
+        var confirmFailSends: [String] = []
+        let confirmFail = TerminalWatchdogController(dependencies: .init(
+            listWindows: { [summary] },
+            readTab: { _, _ in
+                confirmFailReads += 1
+                return confirmFailReads == 1
+                    ? TerminalTabObservation(windowID: 201, tty: "/dev/ttys011", sessionID: "11:1",
+                                             windowName: "codex", isBusy: true,
+                                             processes: ["login", "-zsh", "codex"], contents: errorText)
+                    : nil
+            },
+            sendTabInput: { _, text in confirmFailSends.append(text); return nil },
+            syncMonitoredBadges: { _ in }, now: { start }, sleep: { _ in }
+        ))
+        confirmFail.setMonitoring(true, for: 201)
+        for _ in 0..<50 { await Task.yield() }
+        expect(confirmFailSends.isEmpty, "TY-08: Failed 1.5s confirm read must send zero inputs, got \(confirmFailSends)")
+        expect(confirmFail.monitorStates[201]?.statusText.contains("失败") == true,
+               "TY-08: Failed 1.5s confirm read must surface failure status")
+        expect(confirmFail.menuStatusIcon(for: 201) == "exclamationmark.triangle.fill",
+               "TY-08: Failed read must show warning icon")
+        confirmFail.disableAllMonitoring()
+
+        // TY-08b: Pre-Enter read failure (250ms read returns nil) must NOT send trailing Enter.
+        var preEnterReads = 0
+        var preEnterSends: [String] = []
+        let preEnterFail = TerminalWatchdogController(dependencies: .init(
+            listWindows: { [summary] },
+            readTab: { _, _ in
+                preEnterReads += 1
+                return preEnterReads <= 2
+                    ? TerminalTabObservation(windowID: 201, tty: "/dev/ttys012", sessionID: "12:1",
+                                             windowName: "codex", isBusy: true,
+                                             processes: ["login", "-zsh", "codex"], contents: errorText)
+                    : nil
+            },
+            sendTabInput: { _, text in preEnterSends.append(text); return nil },
+            syncMonitoredBadges: { _ in }, now: { start }, sleep: { _ in }
+        ))
+        preEnterFail.setMonitoring(true, for: 201)
+        for _ in 0..<50 { await Task.yield() }
+        expect(preEnterSends == ["重试"], "TY-08: Pre-Enter nil read must block trailing Enter, got \(preEnterSends)")
+        expect(preEnterFail.monitorStates[201]?.retryCount == 0 && preEnterFail.monitorStates[201]?.statusText.contains("失败") == true,
+               "TY-08: Cancelled Enter must mark send failed without incrementing retryCount")
+        preEnterFail.disableAllMonitoring()
+
+        // TY-09: User starts typing a new draft during the 250ms window before trailing Enter.
+        var liveContents = errorText
+        var draftRaceSends: [String] = []
+        let draftRace = TerminalWatchdogController(dependencies: .init(
+            listWindows: { [summary] },
+            readTab: { _, _ in
+                TerminalTabObservation(windowID: 201, tty: "/dev/ttys013", sessionID: "13:1",
+                                       windowName: "codex", isBusy: true,
+                                       processes: ["login", "-zsh", "codex"], contents: liveContents)
+            },
+            sendTabInput: { _, text in draftRaceSends.append(text); return nil },
+            syncMonitoredBadges: { _ in }, now: { start },
+            sleep: { delay in
+                if delay == TerminalHealthAnalyzer.submitEnterDelay {
+                    liveContents = "› 用户刚刚输入的新草稿"
+                }
+            }
+        ))
+        draftRace.setMonitoring(true, for: 201)
+        for _ in 0..<50 { await Task.yield() }
+        expect(draftRaceSends == ["重试"], "TY-09: Draft typed during 250ms window must block trailing Enter, got \(draftRaceSends)")
+        draftRace.disableAllMonitoring()
+
+        // TY-07: Tab switch or recreated session on same TTY during 1.5s confirm or 250ms Enter window.
+        let activeTTY = "/dev/ttys021"
+        var activeSession = "200:1"
+        var tabRaceSends: [(tty: String, text: String)] = []
+        let tabRace = TerminalWatchdogController(dependencies: .init(
+            listWindows: { [summary] },
+            readTab: { _, expectedTTY in
+                if let expectedTTY, expectedTTY != activeTTY { return nil }
+                return TerminalTabObservation(windowID: 201, tty: activeTTY, sessionID: activeSession,
+                                              windowName: "codex", isBusy: true,
+                                              processes: ["login", "-zsh", "codex"], contents: errorText)
+            },
+            sendTabInput: { target, text in
+                guard target.tty == activeTTY && target.sessionID == activeSession else {
+                    return "会话已切换"
+                }
+                tabRaceSends.append((target.tty, text))
+                return nil
+            },
+            syncMonitoredBadges: { _ in }, now: { start },
+            sleep: { delay in
+                if delay == TerminalHealthAnalyzer.submitEnterDelay {
+                    // Simulate tab closed & recreated reusing same TTY with a new login session ID!
+                    activeSession = "999:2"
+                }
+            }
+        ))
+        tabRace.setMonitoring(true, for: 201)
+        for _ in 0..<50 { await Task.yield() }
+        expect(tabRaceSends.count == 1 && tabRaceSends[0].text == "重试",
+               "TY-07: Recreated session on same TTY during 250ms window must block trailing Enter, got \(tabRaceSends)")
+        tabRace.disableAllMonitoring()
     }
 }

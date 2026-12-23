@@ -88,18 +88,58 @@ struct TermYesUpdateInstaller {
         exit(0)
     }
 
-    private static func run(_ path: String, _ arguments: [String]) -> Int32 {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = arguments
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus
-        } catch {
+    private static func run(_ path: String, _ arguments: [String], timeout: TimeInterval? = nil) -> Int32 {
+        let effectiveTimeout = timeout ?? (
+            ProcessInfo.processInfo.environment["TERMOSAIC_INSTALLER_TOOL_TIMEOUT"]
+                .flatMap(TimeInterval.init) ?? 120
+        )
+        var attributes: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attributes) == 0 else { return 127 }
+        defer { posix_spawnattr_destroy(&attributes) }
+        guard posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0 else {
             return 127
+        }
+        var actions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else { return 127 }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        guard posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
+              posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) == 0,
+              posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0 else {
+            return 127
+        }
+        let argv = ([path] + arguments).map { strdup($0) } + [nil]
+        defer { argv.forEach { free($0) } }
+        guard !argv.dropLast().contains(nil) else { return 127 }
+        var pid: pid_t = 0
+        guard posix_spawn(&pid, path, &actions, &attributes, argv, environ) == 0,
+              pid > 1, pid != getpgrp() else {
+            return 127
+        }
+        var deadline = DispatchTime.now() + effectiveTimeout
+        var sentSignal: Int32 = 0
+        var status: Int32 = 0
+        while true {
+            let waited = waitpid(pid, &status, WNOHANG)
+            if waited == pid {
+                if sentSignal != 0 {
+                    _ = kill(-pid, SIGKILL)
+                    return 124
+                }
+                let low = status & 0x7f
+                return low == 0 ? ((status >> 8) & 0xff) : (128 + low)
+            }
+            if waited < 0 && errno != EINTR {
+                return 127
+            }
+            if DispatchTime.now() >= deadline {
+                if sentSignal == SIGKILL {
+                    return 124
+                }
+                sentSignal = sentSignal == 0 ? SIGTERM : SIGKILL
+                _ = kill(-pid, sentSignal)
+                deadline = .now() + (sentSignal == SIGTERM ? 0.5 : 1.0)
+            }
+            usleep(20_000)
         }
     }
 

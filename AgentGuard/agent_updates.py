@@ -182,21 +182,43 @@ def npm_installation(client, cli):
     return None
 
 
+def claude_update_channel(home=None):
+    settings = (home or HOME) / ".claude/settings.json"
+    permission_modes._checked_path(settings)
+    if not settings.exists():
+        return "latest"
+    if not settings.is_file():
+        raise ValueError("Claude 更新通道配置不是普通文件：" + str(settings))
+    try:
+        data = json.loads(settings.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError("无法读取 Claude 更新通道配置：" + str(error))
+    if not isinstance(data, dict):
+        raise ValueError("Claude 配置根节点不是对象：" + str(settings))
+    if "autoUpdatesChannel" not in data:
+        return "latest"
+    channel = data["autoUpdatesChannel"]
+    if not isinstance(channel, str) or channel not in ("latest", "stable"):
+        raise ValueError("未知 Claude 更新通道：" + str(channel))
+    return channel
+
+
 def version_source(client, installation, current=""):
     if installation:
-        source = REGISTRY + "/" + installation["name"].replace("/", "%2f") + "/latest"
+        tag = (
+            claude_update_channel()
+            if client == "claude" or installation.get("name") == "@anthropic-ai/claude-code"
+            else "latest"
+        )
+        source = REGISTRY + "/" + installation["name"].replace("/", "%2f") + "/" + tag
     else:
         source = NATIVE_SOURCES.get(client, "")
         if client == "opencode" and current and version_key(current)[0] >= 2:
             # OpenCode 2 has a separate official channel; npm opencode-ai is v1.
             source = "https://opencode.ai/update/api/latest/cli/npm"
         if client == "claude":
-            settings = HOME / ".claude/settings.json"
-            if settings.is_file():
-                channel = json.loads(settings.read_text()).get("autoUpdatesChannel", "latest")
-                if channel not in ("latest", "stable"):
-                    raise ValueError("未知 Claude 更新通道：" + str(channel))
-                source = source.rsplit("/", 1)[0] + "/" + channel
+            channel = claude_update_channel()
+            source = source.rsplit("/", 1)[0] + "/" + channel
         if not source and client in NPM_PACKAGES and client != "zcode":
             source = REGISTRY + "/" + NPM_PACKAGES[client][0].replace("/", "%2f") + "/latest"
     return source

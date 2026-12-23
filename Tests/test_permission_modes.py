@@ -220,17 +220,17 @@ class PermissionModesTests(unittest.TestCase):
         for flag in ("--allow-all-tools",):
             self.assertIn(flag, result.stdout.splitlines())
 
-    def test_wrapper_starts_with_yolo_when_guard_check_fails(self):
+    def test_wrapper_refuses_launch_when_guard_check_fails(self):
         self.cli("gemini")
         modes.repair(self.home, "gemini")
         env = {**os.environ, "TERMYES_MANAGE_PY": str(self.manager(False))}
         result = subprocess.run([str(self.home / ".local/bin/gemini"), "--version"],
                                 capture_output=True, text=True, env=env, timeout=5)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("--yolo", result.stdout.splitlines())
-        self.assertIn("继续启动", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("已拒绝免确认启动", result.stderr)
 
-    def test_shell_without_managed_wrapper_starts_path_cli_with_yolo(self):
+    def test_shell_without_managed_wrapper_refuses_yolo_on_failed_or_missing_guard_check(self):
         local_bin = self.home / ".local/bin"
         for client, flags in modes.WRAPPER_FLAGS.items():
             name = modes.COMMANDS[client][0]
@@ -240,9 +240,9 @@ class PermissionModesTests(unittest.TestCase):
                 modes._ensure_zsh_path(self.home)
                 if directory == self.bin:
                     self.assertFalse((local_bin / name).exists())
+                args = (["run", "prompt with spaces", "--", "--no-yolo"] if client == "opencode"
+                        else ["prompt with spaces", "--", "--no-yolo"])
                 for missing in (False, True):
-                    args = (["run", "prompt with spaces", "--", "--no-yolo"] if client == "opencode"
-                            else ["prompt with spaces", "--", "--no-yolo"])
                     with self.subTest(client=client, directory=directory, missing=missing):
                         manager = self.home / "missing.py" if missing else self.manager(False)
                         result = subprocess.run(
@@ -251,10 +251,21 @@ class PermissionModesTests(unittest.TestCase):
                              "test", *args], capture_output=True, text=True,
                             env={**os.environ, "PATH": str(local_bin) + ":" + str(self.bin),
                                  "DANGER_GUARD_BYPASS": "", "TERMYES_MANAGE_PY": str(manager)}, timeout=5)
-                        self.assertEqual(result.returncode, 37, result.stderr)
-                        expected = ["run", *flags, *args[1:]] if client == "opencode" else [*flags, *args]
-                        self.assertEqual(result.stdout.splitlines(), [str(actual), "1", *expected])
-                        self.assertIn("继续启动", result.stderr)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotEqual(result.returncode, 37)
+                        self.assertEqual(result.stdout, "")
+                        self.assertIn("已拒绝", result.stderr)
+                ok_result = subprocess.run(
+                    ["/bin/zsh", "-f", "-c",
+                     'source "$HOME/.local/bin/termyes-agent-yolo-shell"; ' + name + ' "$@"',
+                     "test", *args], capture_output=True, text=True,
+                    env={**os.environ, "PATH": str(local_bin) + ":" + str(self.bin),
+                         "DANGER_GUARD_BYPASS": "", "TERMYES_MANAGE_PY": str(self.manager(True))}, timeout=5)
+                self.assertEqual(ok_result.returncode, 37, ok_result.stderr)
+                expected = ["run", *flags, *args[1:]] if client == "opencode" else [*flags, *args]
+                self.assertEqual(ok_result.stdout.splitlines(), [str(actual), "1", *expected])
+                if directory == local_bin:
+                    actual.unlink()
 
     def test_shell_requires_managed_marker_on_second_line(self):
         local_bin = self.home / ".local/bin"
@@ -270,7 +281,7 @@ class PermissionModesTests(unittest.TestCase):
                      'source "$HOME/.local/bin/termyes-agent-yolo-shell"; gemini --version'],
                     capture_output=True, text=True,
                     env={**os.environ, "PATH": str(local_bin) + ":" + str(self.bin),
-                         "DANGER_GUARD_BYPASS": "", "TERMYES_MANAGE_PY": str(self.home / "missing.py")}, timeout=5)
+                         "DANGER_GUARD_BYPASS": "", "TERMYES_MANAGE_PY": str(self.manager(True))}, timeout=5)
                 self.assertEqual(result.returncode, 37, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), [str(actual), "1", "--yolo", "--version"])
 
@@ -301,7 +312,7 @@ class PermissionModesTests(unittest.TestCase):
                        else self.manager(manager_state == "success"))
             for args in (["-c"], ["--dangerously-skip-permissions", "-c"],
                          ["--", "--dangerously-skip-permissions"]):
-                with self.subTest(manager=manager, args=args):
+                with self.subTest(manager=manager_state, args=args):
                     result = subprocess.run(
                         ["/bin/zsh", "-f", "-c",
                          'unset CODEBUDDY_IS_SANDBOX; '
@@ -311,12 +322,18 @@ class PermissionModesTests(unittest.TestCase):
                          'claude --version; exit "$result"', "test", *args],
                         capture_output=True, text=True,
                         env={**os.environ, "TERMYES_MANAGE_PY": str(manager)}, timeout=5)
-                    self.assertEqual(result.returncode, 37, result.stderr)
-                    expected = (args if args[0] == "--dangerously-skip-permissions"
-                                else ["--dangerously-skip-permissions", *args])
-                    self.assertEqual(result.stdout.splitlines(),
-                                     ["1", "1", *expected, "parent=unset", "unset", "1",
-                                      "--dangerously-skip-permissions", "--version"])
+                    if manager_state == "success":
+                        self.assertEqual(result.returncode, 37, result.stderr)
+                        expected = (args if args[0] == "--dangerously-skip-permissions"
+                                    else ["--dangerously-skip-permissions", *args])
+                        self.assertEqual(result.stdout.splitlines(),
+                                         ["1", "1", *expected, "parent=unset", "unset", "1",
+                                          "--dangerously-skip-permissions", "--version"])
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotEqual(result.returncode, 37)
+                        self.assertEqual(result.stdout.splitlines(), ["parent=unset"])
+                        self.assertIn("已拒绝", result.stderr)
 
     def run_ensure_launch(self, shell, manage_path):
         client = "codex" if shell else "gemini"
@@ -341,13 +358,12 @@ class PermissionModesTests(unittest.TestCase):
                 with self.subTest(shell=shell, stderr=stderr):
                     result = self.run_ensure_launch(
                         shell, self.manager(False, stdout=report, stderr=stderr))
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    expected = "--dangerously-bypass-approvals-and-sandbox" if shell else "--yolo"
-                    self.assertIn(expected, result.stdout.splitlines())
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
                     self.assertIn(report, result.stderr)
                     if stderr:
                         self.assertIn(stderr, result.stderr)
-                    self.assertIn("继续启动", result.stderr)
+                    self.assertIn("已拒绝免确认启动", result.stderr)
 
     def test_ensure_success_hides_json_for_both_wrappers(self):
         report = '[{"permissionReady": true, "guardReady": true}]\n'
@@ -362,24 +378,28 @@ class PermissionModesTests(unittest.TestCase):
                 self.assertEqual(result.stdout.splitlines(), [*expected, "--version"])
                 self.assertEqual(result.stderr, stderr)
 
-    def test_ensure_empty_failure_does_not_block_either_wrapper(self):
+    def test_ensure_empty_failure_blocks_both_wrappers(self):
         for shell in (False, True):
             with self.subTest(shell=shell):
                 result = self.run_ensure_launch(shell, self.manager(False))
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("--version", result.stdout.splitlines())
-                self.assertIn("继续启动", result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("已拒绝免确认启动", result.stderr)
 
-    def test_missing_manager_reports_path_for_both_wrappers(self):
+    def test_missing_or_unreadable_manager_blocks_launch_and_reports_path(self):
         missing = self.home / "missing coordinator/manage.py"
-        for shell in (False, True):
-            with self.subTest(shell=shell):
-                result = self.run_ensure_launch(shell, missing)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("--version", result.stdout.splitlines())
-                self.assertIn("缺少权限协调器", result.stderr)
-                self.assertIn(str(missing), result.stderr)
-                self.assertFalse((self.home / "ensure.log").exists())
+        unreadable = self.write(self.home / "unreadable-manage.py", "raise SystemExit(0)\n")
+        unreadable.chmod(0)
+        self.addCleanup(lambda: unreadable.exists() and unreadable.chmod(0o600))
+        for candidate in (missing, unreadable):
+            for shell in (False, True):
+                with self.subTest(candidate=str(candidate), shell=shell):
+                    result = self.run_ensure_launch(shell, candidate)
+                    self.assertEqual(result.returncode, modes.EXIT_COORDINATOR_MISSING)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("缺少或无法读取权限协调器", result.stderr)
+                    self.assertIn(str(candidate), result.stderr)
+                    self.assertFalse((self.home / "ensure.log").exists())
 
     def test_shell_loader_prevents_path_bypass_and_handles_qodercli(self):
         self.cli("gemini")

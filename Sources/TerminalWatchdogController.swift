@@ -32,12 +32,71 @@ struct TerminalWindowSummary: Equatable, Identifiable {
     }
 }
 
+struct TerminalTabTarget: Equatable {
+    let windowID: Int
+    let tty: String
+    let sessionID: String?
+    let agentProcess: String?
+
+    init(
+        windowID: Int,
+        tty: String = "/dev/ttys000",
+        sessionID: String? = nil,
+        agentProcess: String? = nil
+    ) {
+        self.windowID = windowID
+        self.tty = tty
+        self.sessionID = sessionID
+        self.agentProcess = agentProcess
+    }
+}
+
 struct TerminalTabObservation: Equatable {
     let windowID: Int
+    let tty: String
+    let sessionID: String?
     let windowName: String
     let isBusy: Bool
     let processes: [String]
     let contents: String
+
+    init(
+        windowID: Int,
+        tty: String = "/dev/ttys000",
+        sessionID: String? = nil,
+        windowName: String,
+        isBusy: Bool,
+        processes: [String],
+        contents: String
+    ) {
+        self.windowID = windowID
+        self.tty = tty
+        self.sessionID = sessionID
+        self.windowName = windowName
+        self.isBusy = isBusy
+        self.processes = processes
+        self.contents = contents
+    }
+
+    var target: TerminalTabTarget {
+        TerminalTabTarget(
+            windowID: windowID,
+            tty: tty,
+            sessionID: sessionID,
+            agentProcess: TerminalHealthAnalyzer.supportedRecoveryAgent(from: self)
+        )
+    }
+
+    func matchesTargetSession(_ expected: TerminalTabTarget) -> Bool {
+        guard windowID == expected.windowID,
+              !tty.isEmpty,
+              !expected.tty.isEmpty,
+              tty == expected.tty,
+              sessionID == expected.sessionID else {
+            return false
+        }
+        return true
+    }
 }
 
 enum TerminalRecoveryCommand: String, Equatable {
@@ -50,6 +109,7 @@ enum TerminalHealthVerdict: Equatable {
     case activeProgress
     case draftInInput
     case quietWaiting(stalledSeconds: TimeInterval)
+    case quietNonAgent(processName: String, silentSeconds: TimeInterval)
     case errorStopped(reason: String)
     case stalledTimeout(stalledSeconds: TimeInterval)
 }
@@ -180,6 +240,18 @@ enum TerminalHealthAnalyzer {
     private static let idleShellNames: Set<String> = [
         "login", "zsh", "-zsh", "bash", "-bash", "sh", "-sh",
         "fish", "-fish", "tcsh", "-tcsh", "csh", "-csh", "ksh", "-ksh"
+    ]
+
+    private static let supportedAgentNames: Set<String> = [
+        "codex", "claude", "gemini", "agy", "antigravity", "opencode",
+        "qoder", "qodercli", "codebuddy", "zcode", "cursor-agent",
+        "droid", "crush", "copilot", "pi"
+    ]
+
+    private static let interactiveForegroundBlockers: Set<String> = [
+        "ssh", "sshd", "scp", "sftp", "vim", "nvim", "vi", "nano", "emacs",
+        "less", "more", "man", "top", "htop", "lldb", "gdb",
+        "python", "python3", "irb", "psql", "mysql", "sqlite3", "redis-cli"
     ]
 
     private static let spinnerCharacters = CharacterSet(charactersIn: "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒✳✻✽✢↻⟳")
@@ -322,6 +394,55 @@ enum TerminalHealthAnalyzer {
         !observation.isBusy && activeProcessName(from: observation.processes) == nil
     }
 
+    static func canonicalSupportedAgentToken(_ raw: String) -> String? {
+        let token = normalizedProcessToken(raw).lowercased()
+        guard !token.isEmpty else { return nil }
+        if supportedAgentNames.contains(token) {
+            return token == "antigravity" ? "agy" : (token == "qodercli" ? "qoder" : token)
+        }
+        for prefix in ["codex-", "claude-", "qodercli-", "opencode-"] where token.hasPrefix(prefix) {
+            let base = String(prefix.dropLast())
+            return base == "qodercli" ? "qoder" : base
+        }
+        return nil
+    }
+
+    static func supportedRecoveryAgent(from observation: TerminalTabObservation) -> String? {
+        guard let active = activeProcessName(from: observation.processes) else {
+            return nil
+        }
+        let activeLower = active.lowercased()
+        if interactiveForegroundBlockers.contains(activeLower) {
+            return nil
+        }
+        for raw in observation.processes.reversed() {
+            if let matched = canonicalSupportedAgentToken(raw) {
+                return matched
+            }
+        }
+        if activeLower == "node" || activeLower == "bun" {
+            let titleLower = observation.windowName.lowercased()
+            for candidate in supportedAgentNames where titleLower.contains(candidate) {
+                return candidate == "qodercli" ? "qoder" : candidate
+            }
+            let contentLower = stripANSIEscapes(observation.contents).lowercased()
+            if contentLower.contains("ask codex") || contentLower.contains("permissions: yolo mode") {
+                return "codex"
+            }
+            if contentLower.contains("bypass permissions on") || contentLower.contains("claude code") {
+                return "claude"
+            }
+            if contentLower.contains("gemini cli") {
+                return "gemini"
+            }
+        }
+        return nil
+    }
+
+    static func supportsAutoRecovery(_ observation: TerminalTabObservation) -> Bool {
+        supportedRecoveryAgent(from: observation) != nil
+    }
+
     /// Normalizes pure UI timers and spinner glyphs so a stuck spinner running for 20+ minutes
     /// without producing any new output is detected as stalled rather than mistaken for progress.
     static func normalizedProgressText(from rawContents: String) -> String {
@@ -348,18 +469,74 @@ enum TerminalHealthAnalyzer {
     }
 
     static func hasUncommittedUserDraft(in rawContents: String) -> Bool {
+        if hasInlineCompositionAttributesInPrompt(rawContents) {
+            return true
+        }
         let nonEmpty = cleanedNonEmptyLines(from: rawContents)
         let withoutChrome = stripFooterChrome(from: nonEmpty, preserveDraftPrompt: true)
         guard let lastLine = withoutChrome.last else { return false }
-        guard let promptBody = extractPromptText(from: lastLine) else { return false }
-        if promptBody.isEmpty || isPlaceholderPrompt(promptBody) {
+        if let promptBody = extractPromptText(from: lastLine) {
+            if promptBody.isEmpty || isPlaceholderPrompt(promptBody) {
+                return false
+            }
+            return true
+        }
+        // Check for multiline or soft-wrapped user drafts beneath the latest bottom prompt.
+        let searchStart = max(0, withoutChrome.count - 12)
+        for index in stride(from: withoutChrome.count - 2, through: searchStart, by: -1) {
+            let candidate = withoutChrome[index]
+            if isHorizontalRule(candidate) {
+                break
+            }
+            if extractPromptText(from: candidate) != nil {
+                let trailing = withoutChrome[(index + 1)...]
+                let hasAgentTurnOutput = trailing.contains { line in
+                    isAgentOutputOrStatusLine(line) || matchesErrorLine(line) || isHorizontalRule(line)
+                }
+                if !hasAgentTurnOutput {
+                    return true
+                }
+                break
+            }
+        }
+        return false
+    }
+
+    static func canSubmitPendingRecoveryEnter(
+        in rawContents: String,
+        sentCommand: TerminalRecoveryCommand
+    ) -> Bool {
+        if hasInlineCompositionAttributesInPrompt(rawContents) {
             return false
         }
-        if promptBody == TerminalRecoveryCommand.retry.rawValue
-            || promptBody == TerminalRecoveryCommand.continueWork.rawValue {
+        let nonEmpty = cleanedNonEmptyLines(from: rawContents)
+        let withoutChrome = stripFooterChrome(from: nonEmpty, preserveDraftPrompt: true)
+        guard let lastLine = withoutChrome.last else { return false }
+        if let promptBody = extractPromptText(from: lastLine) {
+            if promptBody.isEmpty || isPlaceholderPrompt(promptBody) {
+                return true
+            }
+            return promptBody == sentCommand.rawValue
+        }
+        return !hasUncommittedUserDraft(in: rawContents)
+    }
+
+    static func isConfirmedRecoverableAgentScreen(_ rawContents: String) -> Bool {
+        let nonEmpty = cleanedNonEmptyLines(from: rawContents)
+        guard !nonEmpty.isEmpty else { return false }
+        if hasUncommittedUserDraft(in: rawContents) {
             return false
         }
-        return true
+        let withoutChrome = stripFooterChrome(from: nonEmpty, preserveDraftPrompt: true)
+        if let lastLine = withoutChrome.last,
+           let promptBody = extractPromptText(from: lastLine),
+           promptBody.isEmpty || isPlaceholderPrompt(promptBody) {
+            return true
+        }
+        if detectStoppedErrorReason(in: rawContents) != nil {
+            return true
+        }
+        return withoutChrome.suffix(6).contains { isAgentOutputOrStatusLine($0) }
     }
 
     static func detectStoppedErrorReason(in rawContents: String) -> String? {
@@ -399,7 +576,8 @@ enum TerminalHealthAnalyzer {
         confirmed: TerminalTabObservation?,
         now: Date,
         lastProgressAt: Date,
-        lastProgressDigest: String?
+        lastProgressDigest: String?,
+        stallTimeoutOverride: TimeInterval? = nil
     ) -> TerminalHealthVerdict {
         let latest = confirmed ?? initial
         if isIdleShell(latest) {
@@ -408,16 +586,31 @@ enum TerminalHealthAnalyzer {
 
         let normalized = normalizedProgressText(from: latest.contents)
         let stalledSeconds = max(0, now.timeIntervalSince(lastProgressAt))
-        let reachedStallTimeout = stalledSeconds >= (stallTimeout - stallEvaluationTolerance)
+        let effectiveStallTimeout = stallTimeoutOverride ?? stallTimeout
+        let tolerance = stallTimeoutOverride == nil
+            ? stallEvaluationTolerance
+            : min(stallEvaluationTolerance, max(0, effectiveStallTimeout * 0.02))
+        let reachedStallTimeout = stalledSeconds >= (effectiveStallTimeout - tolerance)
+
+        guard supportsAutoRecovery(latest) else {
+            if let lastProgressDigest, normalized == lastProgressDigest {
+                let proc = activeProcessName(from: latest.processes) ?? "进程"
+                return .quietNonAgent(processName: proc, silentSeconds: stalledSeconds)
+            }
+            return .activeProgress
+        }
 
         // If the raw screen text changed during the 1.5s confirmation window, the process is
         // actively streaming output or counting through its built-in automatic reconnect loop.
         if let confirmed, confirmed.contents != initial.contents {
             if let lastProgressDigest, normalized == lastProgressDigest {
                 if reachedStallTimeout {
-                    return hasUncommittedUserDraft(in: latest.contents)
-                        ? .draftInInput
-                        : .stalledTimeout(stalledSeconds: stalledSeconds)
+                    if hasUncommittedUserDraft(in: latest.contents) {
+                        return .draftInInput
+                    }
+                    return isConfirmedRecoverableAgentScreen(latest.contents)
+                        ? .stalledTimeout(stalledSeconds: stalledSeconds)
+                        : .quietWaiting(stalledSeconds: stalledSeconds)
                 }
                 return .quietWaiting(stalledSeconds: stalledSeconds)
             }
@@ -436,7 +629,9 @@ enum TerminalHealthAnalyzer {
                 if hasUncommittedUserDraft(in: latest.contents) {
                     return .draftInInput
                 }
-                return .stalledTimeout(stalledSeconds: stalledSeconds)
+                return isConfirmedRecoverableAgentScreen(latest.contents)
+                    ? .stalledTimeout(stalledSeconds: stalledSeconds)
+                    : .quietWaiting(stalledSeconds: stalledSeconds)
             }
             return .quietWaiting(stalledSeconds: stalledSeconds)
         }
@@ -508,15 +703,62 @@ enum TerminalHealthAnalyzer {
     }
 
     private static func extractPromptText(from line: String) -> String? {
-        for marker in ["›", "❯"] {
+        for marker in ["›", "❯", "»", "＞"] {
             if line == marker {
                 return ""
             }
-            if line.hasPrefix(marker + " ") {
-                return String(line.dropFirst(marker.count + 1)).trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix(marker) {
+                return String(line.dropFirst(marker.count)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        for asciiMarker in [">", "λ"] {
+            if line == asciiMarker {
+                return ""
+            }
+            if line.hasPrefix(asciiMarker + " ") || line.hasPrefix(asciiMarker + "\t") {
+                return String(line.dropFirst(asciiMarker.count)).trimmingCharacters(in: .whitespaces)
             }
         }
         return nil
+    }
+
+    private static func hasInlineCompositionAttributesInPrompt(_ rawContents: String) -> Bool {
+        let rawLines = rawContents.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !rawLines.isEmpty else { return false }
+        let tail = rawLines.suffix(10)
+        // Check whether a prompt line in the bottom input region carries underline/reverse IME attributes.
+        let imePattern = #"\u001B\[(?:[0-9;]*;)?(?:4|7|53)(?:;[0-9;]*|:[0-9:]*)?m"#
+        for rawLine in tail.reversed() {
+            let clean = stripANSIEscapes(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if isHorizontalRule(clean) || isStatusFooterLine(clean) {
+                continue
+            }
+            if extractPromptText(from: clean) != nil {
+                return rawLine.range(of: imePattern, options: .regularExpression) != nil
+            }
+            break
+        }
+        return false
+    }
+
+    private static func isAgentOutputOrStatusLine(_ line: String) -> Bool {
+        for prefix in ["• ", "■ ", "✗ ", "✖ ", "❌", "└", "╭", "╰", "│"] where line.hasPrefix(prefix) {
+            return true
+        }
+        if line.unicodeScalars.contains(where: { spinnerCharacters.contains($0) }) {
+            return true
+        }
+        let lower = line.lowercased()
+        if lower.contains("esc to interrupt")
+            || lower.contains("ctrl+c to interrupt")
+            || lower.hasPrefix("working (")
+            || lower.hasPrefix("thinking (")
+            || lower.hasPrefix("reconnecting") {
+            return true
+        }
+        return false
     }
 
     private static func isPlaceholderPrompt(_ text: String) -> Bool {
@@ -584,6 +826,8 @@ enum TerminalHealthAnalyzer {
 final class TerminalWatchdogController: NSObject, ObservableObject {
     struct WindowMonitorState: Equatable {
         let windowID: Int
+        var boundTarget: TerminalTabTarget?
+        var notifyOnly: Bool = false
         var checkInterval: TimeInterval
         var enabledAt: Date
         var lastProgressAt: Date
@@ -599,17 +843,60 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
 
     struct Dependencies {
         var listWindows: @MainActor () -> [TerminalWindowSummary]?
-        var readWindow: @MainActor (Int) -> TerminalTabObservation?
-        var sendInput: @MainActor (Int, String) -> String?
+        var readTab: @MainActor (Int, String?) -> TerminalTabObservation?
+        var sendTabInput: @MainActor (TerminalTabTarget, String) -> String?
         var syncMonitoredBadges: @MainActor (Set<Int>) -> Void
         var now: () -> Date
         var sleep: (TimeInterval) async -> Void
 
+        init(
+            listWindows: @escaping @MainActor () -> [TerminalWindowSummary]?,
+            readTab: @escaping @MainActor (Int, String?) -> TerminalTabObservation?,
+            sendTabInput: @escaping @MainActor (TerminalTabTarget, String) -> String?,
+            syncMonitoredBadges: @escaping @MainActor (Set<Int>) -> Void,
+            now: @escaping () -> Date,
+            sleep: @escaping (TimeInterval) async -> Void
+        ) {
+            self.listWindows = listWindows
+            self.readTab = readTab
+            self.sendTabInput = sendTabInput
+            self.syncMonitoredBadges = syncMonitoredBadges
+            self.now = now
+            self.sleep = sleep
+        }
+
+        init(
+            listWindows: @escaping @MainActor () -> [TerminalWindowSummary]?,
+            readWindow: @escaping @MainActor (Int) -> TerminalTabObservation?,
+            sendInput: @escaping @MainActor (Int, String) -> String?,
+            syncMonitoredBadges: @escaping @MainActor (Set<Int>) -> Void,
+            now: @escaping () -> Date,
+            sleep: @escaping (TimeInterval) async -> Void
+        ) {
+            self.init(
+                listWindows: listWindows,
+                readTab: { windowID, expectedTTY in
+                    guard let obs = readWindow(windowID) else { return nil }
+                    if let expectedTTY, obs.tty != expectedTTY {
+                        return nil
+                    }
+                    return obs
+                },
+                sendTabInput: { target, text in
+                    guard !target.tty.isEmpty else { return "缺少目标标签页身份" }
+                    return sendInput(target.windowID, text)
+                },
+                syncMonitoredBadges: syncMonitoredBadges,
+                now: now,
+                sleep: sleep
+            )
+        }
+
         static var noop: Dependencies {
             Dependencies(
                 listWindows: { [] },
-                readWindow: { _ in nil },
-                sendInput: { _, _ in nil },
+                readTab: { _, _ in nil },
+                sendTabInput: { _, _ in nil },
                 syncMonitoredBadges: { _ in },
                 now: { Date() },
                 sleep: { seconds in
@@ -625,6 +912,7 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
     @Published private(set) var monitoredWindowIDs: Set<Int> = []
     @Published private(set) var monitorStates: [Int: WindowMonitorState] = [:]
     @Published private(set) var customIntervalsByWindowID: [Int: TimeInterval] = [:]
+    @Published private(set) var notifyOnlyWindowIDs: Set<Int> = []
     @Published private(set) var inFlightWindowIDs: Set<Int> = []
 
     let checkInterval: TimeInterval
@@ -712,6 +1000,19 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
         monitoredWindowIDs.isEmpty ? "终端监控" : "终端监控（\(monitoredWindowIDs.count)）"
     }
 
+    func isNotifyOnly(_ windowID: Int) -> Bool {
+        notifyOnlyWindowIDs.contains(windowID)
+    }
+
+    func setNotifyOnly(_ enabled: Bool, for windowID: Int) {
+        if enabled {
+            notifyOnlyWindowIDs.insert(windowID)
+        } else {
+            notifyOnlyWindowIDs.remove(windowID)
+        }
+        monitorStates[windowID]?.notifyOnly = enabled
+    }
+
     func menuStatusIcon(for windowID: Int) -> String {
         guard monitoredWindowIDs.contains(windowID) else {
             return "circle"
@@ -720,8 +1021,7 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
             return "clock.arrow.circlepath"
         }
         if let state = monitorStates[windowID],
-           (state.retryCount > 0 || state.continueCount > 0),
-           state.statusText.contains("失败") {
+           state.statusText.contains("失败") || state.statusText.contains("已变更") {
             return "exclamationmark.triangle.fill"
         }
         return "checkmark.circle.fill"
@@ -773,6 +1073,8 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
             monitoredWindowIDs.insert(windowID)
             monitorStates[windowID] = WindowMonitorState(
                 windowID: windowID,
+                boundTarget: nil,
+                notifyOnly: notifyOnlyWindowIDs.contains(windowID),
                 checkInterval: windowInterval,
                 enabledAt: now,
                 lastProgressAt: now,
@@ -872,6 +1174,7 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
     private func pruneClosedMonitoredWindows(liveSummaries: [TerminalWindowSummary]) {
         let liveIDs = Set(liveSummaries.map(\.windowID))
         customIntervalsByWindowID = customIntervalsByWindowID.filter { liveIDs.contains($0.key) }
+        notifyOnlyWindowIDs = notifyOnlyWindowIDs.filter { liveIDs.contains($0) }
         guard !monitoredWindowIDs.isEmpty else { return }
         let closed = monitoredWindowIDs.subtracting(liveIDs)
         guard !closed.isEmpty else { return }
@@ -899,22 +1202,109 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
             inFlightWindowIDs.remove(windowID)
         }
 
-        guard let initial = dependencies.readWindow(windowID) else {
+        let existingBoundTarget = monitorStates[windowID]?.boundTarget
+        guard let initial = dependencies.readTab(windowID, existingBoundTarget?.tty) else {
             refreshWindowList()
             if monitoredWindowIDs.contains(windowID),
-               currentRevision(for: windowID) == expectedRevision {
-                monitorStates[windowID]?.statusText = "未能读取终端内容，等待下次检查"
+               currentRevision(for: windowID) == expectedRevision,
+               var state = monitorStates[windowID] {
+                let failTime = dependencies.now()
+                let windowInterval = effectiveCheckInterval(for: windowID)
+                state.checkInterval = windowInterval
+                state.lastCheckedAt = failTime
+                state.nextCheckAt = failTime.addingTimeInterval(windowInterval)
+                state.statusText = existingBoundTarget == nil
+                    ? "读取终端失败，等待下次检查"
+                    : "读取目标标签页失败或已切换，等待下次检查"
+                state.lastActionDetail = "[\(Self.formatFullTimestamp(failTime))] 无法读取绑定标签页内容，已跳过本轮自动操作。"
+                monitorStates[windowID] = state
+                rescheduleTickTimer()
             }
             return
         }
 
+        guard !initial.tty.isEmpty else {
+            if monitoredWindowIDs.contains(windowID),
+               currentRevision(for: windowID) == expectedRevision,
+               var state = monitorStates[windowID] {
+                let failTime = dependencies.now()
+                let windowInterval = effectiveCheckInterval(for: windowID)
+                state.checkInterval = windowInterval
+                state.lastCheckedAt = failTime
+                state.nextCheckAt = failTime.addingTimeInterval(windowInterval)
+                state.statusText = "无法确认标签页身份失败，已暂停发送"
+                state.lastActionDetail = "[\(Self.formatFullTimestamp(failTime))] 无法获取终端 TTY 身份，拒绝自动输入。"
+                monitorStates[windowID] = state
+                rescheduleTickTimer()
+            }
+            return
+        }
+
+        if let existingBoundTarget, !initial.matchesTargetSession(existingBoundTarget) {
+            if monitoredWindowIDs.contains(windowID),
+               currentRevision(for: windowID) == expectedRevision,
+               var state = monitorStates[windowID] {
+                let failTime = dependencies.now()
+                let windowInterval = effectiveCheckInterval(for: windowID)
+                state.checkInterval = windowInterval
+                state.lastCheckedAt = failTime
+                state.nextCheckAt = failTime.addingTimeInterval(windowInterval)
+                state.statusText = "目标标签页会话已变更，已停止自动发送"
+                state.lastActionDetail = "[\(Self.formatFullTimestamp(failTime))] 检测到标签页或底层会话身份与初始绑定不一致，已取消自动输入。"
+                monitorStates[windowID] = state
+                rescheduleTickTimer()
+            }
+            return
+        }
+
+        let activeTarget = TerminalTabTarget(
+            windowID: windowID,
+            tty: initial.tty,
+            sessionID: existingBoundTarget?.sessionID ?? initial.sessionID,
+            agentProcess: TerminalHealthAnalyzer.supportedRecoveryAgent(from: initial)
+        )
+
         var confirmed: TerminalTabObservation?
         if !TerminalHealthAnalyzer.isIdleShell(initial),
+           TerminalHealthAnalyzer.supportsAutoRecovery(initial),
            TerminalHealthAnalyzer.detectStoppedErrorReason(in: initial.contents) != nil {
             await dependencies.sleep(stillnessConfirmDelay)
             guard monitoredWindowIDs.contains(windowID),
                   currentRevision(for: windowID) == expectedRevision else { return }
-            confirmed = dependencies.readWindow(windowID) ?? initial
+            guard let secondRead = dependencies.readTab(windowID, activeTarget.tty) else {
+                let failTime = dependencies.now()
+                if var state = monitorStates[windowID] {
+                    let windowInterval = effectiveCheckInterval(for: windowID)
+                    state.boundTarget = state.boundTarget ?? activeTarget
+                    state.checkInterval = windowInterval
+                    state.lastCheckedAt = failTime
+                    state.nextCheckAt = failTime.addingTimeInterval(windowInterval)
+                    state.statusText = "复核读取终端失败，已取消发送"
+                    state.lastActionDetail = "[\(Self.formatFullTimestamp(failTime))] 1.5 秒静止复核读取失败，已拒绝使用旧快照自动输入。"
+                    monitorStates[windowID] = state
+                }
+                refreshWindowList()
+                rescheduleTickTimer()
+                return
+            }
+            guard secondRead.matchesTargetSession(activeTarget),
+                  TerminalHealthAnalyzer.supportedRecoveryAgent(from: secondRead) == activeTarget.agentProcess else {
+                let failTime = dependencies.now()
+                if var state = monitorStates[windowID] {
+                    let windowInterval = effectiveCheckInterval(for: windowID)
+                    state.boundTarget = state.boundTarget ?? activeTarget
+                    state.checkInterval = windowInterval
+                    state.lastCheckedAt = failTime
+                    state.nextCheckAt = failTime.addingTimeInterval(windowInterval)
+                    state.statusText = "复核期间目标会话已变更，已取消发送"
+                    state.lastActionDetail = "[\(Self.formatFullTimestamp(failTime))] 1.5 秒静止复核期间标签页或运行进程发生变化，已取消自动输入。"
+                    monitorStates[windowID] = state
+                }
+                refreshWindowList()
+                rescheduleTickTimer()
+                return
+            }
+            confirmed = secondRead
         }
 
         let latest = confirmed ?? initial
@@ -923,19 +1313,39 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
               monitoredWindowIDs.contains(windowID),
               currentRevision(for: windowID) == expectedRevision else { return }
 
+        if state.boundTarget == nil {
+            state.boundTarget = activeTarget
+        } else if var existing = state.boundTarget {
+            existing = TerminalTabTarget(
+                windowID: existing.windowID,
+                tty: existing.tty,
+                sessionID: existing.sessionID,
+                agentProcess: TerminalHealthAnalyzer.supportedRecoveryAgent(from: latest)
+            )
+            state.boundTarget = existing
+        }
+        state.notifyOnly = notifyOnlyWindowIDs.contains(windowID)
+
         let normalized = TerminalHealthAnalyzer.normalizedProgressText(from: latest.contents)
 
         let verdict: TerminalHealthVerdict
         if isInitialBaseline && state.lastProgressDigest == nil {
-            // On initial enablement, immediately recover if the terminal is already sitting on a
-            // stopped stream/API error; otherwise record the baseline snapshot and wait 4 minutes.
+            // On initial enablement, immediately recover only if a supported Agent is sitting on a
+            // confirmed stopped stream/API error with an empty input box; otherwise record baseline.
             if TerminalHealthAnalyzer.isIdleShell(latest) {
                 verdict = .idleShell
+            } else if !TerminalHealthAnalyzer.supportsAutoRecovery(latest) {
+                let proc = TerminalHealthAnalyzer.activeProcessName(from: latest.processes) ?? "进程"
+                verdict = .quietNonAgent(processName: proc, silentSeconds: 0)
             } else if let confirmed, confirmed.contents == initial.contents,
                       let reason = TerminalHealthAnalyzer.detectStoppedErrorReason(in: latest.contents) {
-                verdict = TerminalHealthAnalyzer.hasUncommittedUserDraft(in: latest.contents)
-                    ? .draftInInput
-                    : .errorStopped(reason: reason)
+                if TerminalHealthAnalyzer.hasUncommittedUserDraft(in: latest.contents) {
+                    verdict = .draftInInput
+                } else if TerminalHealthAnalyzer.isConfirmedRecoverableAgentScreen(latest.contents) {
+                    verdict = .errorStopped(reason: reason)
+                } else {
+                    verdict = .activeProgress
+                }
             } else {
                 verdict = .activeProgress
             }
@@ -952,6 +1362,13 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
         state.checkInterval = windowInterval
         state.lastCheckedAt = checkTime
         state.nextCheckAt = checkTime.addingTimeInterval(windowInterval)
+
+        let verifiedSendTarget = TerminalTabTarget(
+            windowID: windowID,
+            tty: latest.tty,
+            sessionID: activeTarget.sessionID,
+            agentProcess: TerminalHealthAnalyzer.supportedRecoveryAgent(from: latest)
+        )
 
         switch verdict {
         case .idleShell:
@@ -972,12 +1389,39 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
 
         case .quietWaiting(let stalledSeconds):
             let mins = max(1, Int((stalledSeconds / 60).rounded()))
-            state.statusText = "静默 \(mins) 分钟 · 满 20 分钟发继续"
+            state.statusText = state.notifyOnly
+                ? "静默 \(mins) 分钟 · 仅提醒模式"
+                : "静默 \(mins) 分钟 · 满 20 分钟发继续"
+            monitorStates[windowID] = state
+
+        case .quietNonAgent(let processName, let silentSeconds):
+            if state.lastProgressDigest == nil {
+                state.lastProgressAt = checkTime
+                state.lastProgressDigest = normalized
+            }
+            let mins = Int((silentSeconds / 60).rounded())
+            state.statusText = mins >= 1
+                ? "\(processName) 静默 \(mins) 分钟（非受管 Agent，仅观察）"
+                : "\(processName) 运行中（非受管 Agent，仅观察）"
             monitorStates[windowID] = state
 
         case .errorStopped(let reason):
+            if state.notifyOnly {
+                let hm = Self.formatHourMinute(checkTime)
+                state.lastActionSummary = "\(hm) 待处理报错"
+                state.statusText = "\(hm) 检测到报错（仅提醒，未自动输入）"
+                state.lastActionDetail = "[\(Self.formatFullTimestamp(checkTime))] 检测到报错/断流（当前为仅提醒模式，未发送自动输入）：\n\(reason)"
+                monitorStates[windowID] = state
+                break
+            }
+            guard verifiedSendTarget.agentProcess != nil,
+                  TerminalHealthAnalyzer.isConfirmedRecoverableAgentScreen(latest.contents) else {
+                state.statusText = "检测到异常输出，但未确认输入框为空，暂缓自动输入"
+                monitorStates[windowID] = state
+                break
+            }
             monitorStates[windowID] = state
-            let sendError = await deliverRecoveryCommand(.retry, to: windowID, expectedRevision: expectedRevision)
+            let sendError = await deliverRecoveryCommand(.retry, to: verifiedSendTarget, expectedRevision: expectedRevision)
             guard monitoredWindowIDs.contains(windowID),
                   currentRevision(for: windowID) == expectedRevision,
                   var updated = monitorStates[windowID] else { return }
@@ -991,7 +1435,8 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
             } else {
                 updated.retryCount += 1
                 updated.lastProgressAt = actionTime
-                if let postSend = dependencies.readWindow(windowID) {
+                if let postSend = dependencies.readTab(windowID, verifiedSendTarget.tty),
+                   postSend.matchesTargetSession(verifiedSendTarget) {
                     updated.lastProgressDigest = TerminalHealthAnalyzer.normalizedProgressText(from: postSend.contents)
                 }
                 let hm = Self.formatHourMinute(actionTime)
@@ -1002,8 +1447,23 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
             monitorStates[windowID] = updated
 
         case .stalledTimeout(let stalledSeconds):
+            let mins = max(20, Int((stalledSeconds / 60).rounded()))
+            if state.notifyOnly {
+                let hm = Self.formatHourMinute(checkTime)
+                state.lastActionSummary = "\(hm) 静默超时提醒"
+                state.statusText = "\(hm) 静默 \(mins) 分钟（仅提醒，未自动输入）"
+                state.lastActionDetail = "[\(Self.formatFullTimestamp(checkTime))] 终端已静默 \(mins) 分钟（当前为仅提醒模式，未自动发送「继续」）。"
+                monitorStates[windowID] = state
+                break
+            }
+            guard verifiedSendTarget.agentProcess != nil,
+                  TerminalHealthAnalyzer.isConfirmedRecoverableAgentScreen(latest.contents) else {
+                state.statusText = "静默 \(mins) 分钟（未确认空输入框，仅提醒）"
+                monitorStates[windowID] = state
+                break
+            }
             monitorStates[windowID] = state
-            let sendError = await deliverRecoveryCommand(.continueWork, to: windowID, expectedRevision: expectedRevision)
+            let sendError = await deliverRecoveryCommand(.continueWork, to: verifiedSendTarget, expectedRevision: expectedRevision)
             guard monitoredWindowIDs.contains(windowID),
                   currentRevision(for: windowID) == expectedRevision,
                   var updated = monitorStates[windowID] else { return }
@@ -1011,14 +1471,14 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
             let updatedInterval = effectiveCheckInterval(for: windowID)
             updated.checkInterval = updatedInterval
             updated.nextCheckAt = actionTime.addingTimeInterval(updatedInterval)
-            let mins = max(20, Int((stalledSeconds / 60).rounded()))
             if let sendError {
                 updated.statusText = "发送「继续」失败"
                 updated.lastActionDetail = "[\(Self.formatFullTimestamp(actionTime))] 发送「继续」失败：\(sendError)"
             } else {
                 updated.continueCount += 1
                 updated.lastProgressAt = actionTime
-                if let postSend = dependencies.readWindow(windowID) {
+                if let postSend = dependencies.readTab(windowID, verifiedSendTarget.tty),
+                   postSend.matchesTargetSession(verifiedSendTarget) {
                     updated.lastProgressDigest = TerminalHealthAnalyzer.normalizedProgressText(from: postSend.contents)
                 }
                 let hm = Self.formatHourMinute(actionTime)
@@ -1039,46 +1499,23 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
         now: Date,
         state: WindowMonitorState
     ) -> TerminalHealthVerdict {
-        if stallTimeout == TerminalHealthAnalyzer.stallTimeout {
-            return TerminalHealthAnalyzer.evaluate(
-                initial: initial,
-                confirmed: confirmed,
-                now: now,
-                lastProgressAt: state.lastProgressAt,
-                lastProgressDigest: state.lastProgressDigest
-            )
-        }
-        // Custom stallTimeout hook used by fast unit tests.
-        let latest = confirmed ?? initial
-        if TerminalHealthAnalyzer.isIdleShell(latest) {
-            return .idleShell
-        }
-        let normalized = TerminalHealthAnalyzer.normalizedProgressText(from: latest.contents)
-        let stalledSeconds = max(0, now.timeIntervalSince(state.lastProgressAt))
-        let tolerance = min(TerminalHealthAnalyzer.stallEvaluationTolerance, max(0, stallTimeout * 0.02))
-        let reachedStall = stalledSeconds >= (stallTimeout - tolerance)
-
-        if let confirmed, confirmed.contents != initial.contents {
-            if let prev = state.lastProgressDigest, normalized == prev {
-                return reachedStall ? .stalledTimeout(stalledSeconds: stalledSeconds) : .quietWaiting(stalledSeconds: stalledSeconds)
-            }
-            return .activeProgress
-        }
-        if let reason = TerminalHealthAnalyzer.detectStoppedErrorReason(in: latest.contents) {
-            return TerminalHealthAnalyzer.hasUncommittedUserDraft(in: latest.contents) ? .draftInInput : .errorStopped(reason: reason)
-        }
-        if let prev = state.lastProgressDigest, normalized == prev {
-            if reachedStall {
-                return TerminalHealthAnalyzer.hasUncommittedUserDraft(in: latest.contents) ? .draftInInput : .stalledTimeout(stalledSeconds: stalledSeconds)
-            }
-            return .quietWaiting(stalledSeconds: stalledSeconds)
-        }
-        return .activeProgress
+        TerminalHealthAnalyzer.evaluate(
+            initial: initial,
+            confirmed: confirmed,
+            now: now,
+            lastProgressAt: state.lastProgressAt,
+            lastProgressDigest: state.lastProgressDigest,
+            stallTimeoutOverride: stallTimeout == TerminalHealthAnalyzer.stallTimeout ? nil : stallTimeout
+        )
     }
 
     private func executeManualCommand(_ command: TerminalRecoveryCommand, for windowID: Int) async {
-        guard let snapshot = dependencies.readWindow(windowID) else {
+        let boundTTY = monitorStates[windowID]?.boundTarget?.tty
+        guard let snapshot = dependencies.readTab(windowID, boundTTY), !snapshot.tty.isEmpty else {
             refreshWindowList()
+            if monitoredWindowIDs.contains(windowID) {
+                monitorStates[windowID]?.statusText = "读取终端失败，未发送「\(command.rawValue)」"
+            }
             return
         }
         let now = dependencies.now()
@@ -1089,9 +1526,28 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
             }
             return
         }
+        guard let agentProc = TerminalHealthAnalyzer.supportedRecoveryAgent(from: snapshot) else {
+            if monitoredWindowIDs.contains(windowID) {
+                monitorStates[windowID]?.statusText = "当前进程不支持自动恢复协议，已跳过发送"
+                monitorStates[windowID]?.lastActionDetail = "[\(Self.formatFullTimestamp(now))] 当前前台进程并非受支持的 Agent，已拒绝注入「\(command.rawValue)」。"
+            }
+            return
+        }
+        if TerminalHealthAnalyzer.hasUncommittedUserDraft(in: snapshot.contents) {
+            if monitoredWindowIDs.contains(windowID) {
+                monitorStates[windowID]?.statusText = "输入框有未提交草稿，已跳过发送"
+            }
+            return
+        }
 
+        let target = TerminalTabTarget(
+            windowID: windowID,
+            tty: snapshot.tty,
+            sessionID: monitorStates[windowID]?.boundTarget?.sessionID ?? snapshot.sessionID,
+            agentProcess: agentProc
+        )
         let revision = currentRevision(for: windowID)
-        let sendError = await deliverRecoveryCommand(command, to: windowID, expectedRevision: nil)
+        let sendError = await deliverRecoveryCommand(command, to: target, expectedRevision: nil)
         let finishTime = dependencies.now()
         if monitoredWindowIDs.contains(windowID),
            currentRevision(for: windowID) == revision,
@@ -1105,7 +1561,8 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
                 state.checkInterval = updatedInterval
                 state.lastProgressAt = finishTime
                 state.nextCheckAt = finishTime.addingTimeInterval(updatedInterval)
-                if let post = dependencies.readWindow(windowID) {
+                if let post = dependencies.readTab(windowID, target.tty),
+                   post.matchesTargetSession(target) {
                     state.lastProgressDigest = TerminalHealthAnalyzer.normalizedProgressText(from: post.contents)
                 }
                 let hm = Self.formatHourMinute(finishTime)
@@ -1118,28 +1575,42 @@ final class TerminalWatchdogController: NSObject, ObservableObject {
         }
     }
 
-    /// Sends the recovery text and follows up with a separate Enter keystroke after 250ms so
-    /// raw-mode TUIs with paste-burst detection (such as OpenAI Codex and Claude Code) submit
-    /// the prompt instead of leaving it uncommitted in the input box.
+    /// Sends the recovery text and follows up with a separate Enter keystroke after 250ms only
+    /// if the exact same tab, session, supported Agent process, and input box state remain valid.
     private func deliverRecoveryCommand(
         _ command: TerminalRecoveryCommand,
-        to windowID: Int,
+        to target: TerminalTabTarget,
         expectedRevision: UInt64?
     ) async -> String? {
-        if let firstError = dependencies.sendInput(windowID, command.rawValue) {
+        guard !target.tty.isEmpty, target.agentProcess != nil else {
+            return "缺少已确认的受支持 Agent 标签页身份"
+        }
+        if let firstError = dependencies.sendTabInput(target, command.rawValue) {
             return firstError
         }
         await dependencies.sleep(submitEnterDelay)
         if let expectedRevision {
-            guard monitoredWindowIDs.contains(windowID),
-                  currentRevision(for: windowID) == expectedRevision else {
-                return nil
+            guard monitoredWindowIDs.contains(target.windowID),
+                  currentRevision(for: target.windowID) == expectedRevision else {
+                return "监控状态已变更，已取消发送回车"
             }
         }
-        if let snapshot = dependencies.readWindow(windowID), TerminalHealthAnalyzer.isIdleShell(snapshot) {
-            return nil
+        guard let snapshot = dependencies.readTab(target.windowID, target.tty) else {
+            return "提交回车前读取终端状态失败，已取消发送回车"
         }
-        return dependencies.sendInput(windowID, "")
+        guard snapshot.matchesTargetSession(target) else {
+            return "提交回车前标签页或会话身份已变化，已取消发送回车"
+        }
+        if TerminalHealthAnalyzer.isIdleShell(snapshot) {
+            return "提交回车前进程已退出为空闲 Shell，已取消发送回车"
+        }
+        guard TerminalHealthAnalyzer.supportedRecoveryAgent(from: snapshot) == target.agentProcess else {
+            return "提交回车前运行进程已变化，已取消发送回车"
+        }
+        guard TerminalHealthAnalyzer.canSubmitPendingRecoveryEnter(in: snapshot.contents, sentCommand: command) else {
+            return "提交回车前检测到新的用户输入草稿，已取消发送回车"
+        }
+        return dependencies.sendTabInput(target, "")
     }
 
     private func startListRefreshTimer() {

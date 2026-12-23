@@ -1978,50 +1978,146 @@ final class TerminalManager: NSObject, ObservableObject {
         return summaries.sorted { $0.badgeNumber < $1.badgeNumber }
     }
 
-    func readWatchdogObservation(windowID: Int) -> TerminalTabObservation? {
+    private static func escapeAppleScriptString(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+    }
+
+    nonisolated static func ttySessionIdentifier(for ttyPath: String) -> String? {
+        guard ttyPath.hasPrefix("/dev/") else { return nil }
+        var st = stat()
+        guard stat(ttyPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFCHR else {
+            return nil
+        }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_TTY, Int32(bitPattern: UInt32(st.st_rdev))]
+        var byteCount: Int = 0
+        guard sysctl(&mib, 4, nil, &byteCount, nil, 0) == 0, byteCount > 0 else {
+            return nil
+        }
+        let stride = MemoryLayout<kinfo_proc>.stride
+        let capacity = (byteCount / stride) + 8
+        var procs = Array(repeating: kinfo_proc(), count: capacity)
+        var actualBytes = capacity * stride
+        guard sysctl(&mib, 4, &procs, &actualBytes, nil, 0) == 0 else {
+            return nil
+        }
+        let count = actualBytes / stride
+        guard count > 0 else { return nil }
+        let slice = procs.prefix(count).filter { $0.kp_proc.p_pid > 0 }
+        guard !slice.isEmpty else { return nil }
+        // Prefer the oldest root process attached to this PTY (typically login or initial shell).
+        let leader = slice.min { lhs, rhs in
+            let lt = (lhs.kp_proc.p_starttime.tv_sec, lhs.kp_proc.p_starttime.tv_usec, lhs.kp_proc.p_pid)
+            let rt = (rhs.kp_proc.p_starttime.tv_sec, rhs.kp_proc.p_starttime.tv_usec, rhs.kp_proc.p_pid)
+            return lt < rt
+        }!
+        return "\(leader.kp_proc.p_pid):\(leader.kp_proc.p_starttime.tv_sec).\(leader.kp_proc.p_starttime.tv_usec)"
+    }
+
+    func readWatchdogObservation(windowID: Int, expectedTTY: String? = nil) -> TerminalTabObservation? {
         guard windowID > 0 else { return nil }
+        if let expectedTTY, expectedTTY.isEmpty {
+            return nil
+        }
         guard scriptExecutor != nil || terminalApplication() != nil else {
             return nil
         }
-        let source = """
-        tell application id "com.apple.Terminal"
-            if not (exists (first window whose id is \(windowID))) then
-                return {}
-            end if
-            set targetWindow to first window whose id is \(windowID)
-            if (count of tabs of targetWindow) is 0 then
-                return {}
-            end if
-            set winName to ""
-            try
-                set winName to name of targetWindow
-            end try
-            set tabBusy to false
-            try
-                set tabBusy to busy of selected tab of targetWindow
-            end try
-            set tabProcs to {}
-            try
-                set tabProcs to processes of selected tab of targetWindow
-            end try
-            set tabContents to ""
-            try
-                set tabContents to contents of selected tab of targetWindow
-            end try
-            return {winName, tabBusy, tabProcs, tabContents}
-        end tell
-        """
+        let source: String
+        if let expectedTTY {
+            let escapedTTY = Self.escapeAppleScriptString(expectedTTY)
+            source = """
+            tell application id "com.apple.Terminal"
+                if not (exists (first window whose id is \(windowID))) then
+                    return {}
+                end if
+                set targetWindow to first window whose id is \(windowID)
+                if (count of tabs of targetWindow) is 0 then
+                    return {}
+                end if
+                set matchedTabs to (every tab of targetWindow whose tty is "\(escapedTTY)")
+                if (count of matchedTabs) is not 1 then
+                    return {}
+                end if
+                set targetTab to item 1 of matchedTabs
+                if not (selected of targetTab) then
+                    return {}
+                end if
+                set winName to ""
+                try
+                    set winName to name of targetWindow
+                end try
+                set tabTTY to tty of targetTab
+                set tabBusy to false
+                try
+                    set tabBusy to busy of targetTab
+                end try
+                set tabProcs to {}
+                try
+                    set tabProcs to processes of targetTab
+                end try
+                set tabContents to ""
+                try
+                    set tabContents to contents of targetTab
+                end try
+                return {winName, tabTTY, tabBusy, tabProcs, tabContents}
+            end tell
+            """
+        } else {
+            source = """
+            tell application id "com.apple.Terminal"
+                if not (exists (first window whose id is \(windowID))) then
+                    return {}
+                end if
+                set targetWindow to first window whose id is \(windowID)
+                if (count of tabs of targetWindow) is 0 then
+                    return {}
+                end if
+                set targetTab to selected tab of targetWindow
+                set winName to ""
+                try
+                    set winName to name of targetWindow
+                end try
+                set tabTTY to ""
+                try
+                    set tabTTY to tty of targetTab
+                end try
+                set tabBusy to false
+                try
+                    set tabBusy to busy of targetTab
+                end try
+                set tabProcs to {}
+                try
+                    set tabProcs to processes of targetTab
+                end try
+                set tabContents to ""
+                try
+                    set tabContents to contents of targetTab
+                end try
+                return {winName, tabTTY, tabBusy, tabProcs, tabContents}
+            end tell
+            """
+        }
         guard let result = executeAppleScript(source),
               result.descriptorType == typeAEList,
-              result.numberOfItems >= 4 else {
+              result.numberOfItems >= 5 else {
             return nil
         }
         let winName = result.atIndex(1)?.stringValue ?? ""
-        let isBusy = result.atIndex(2)?.booleanValue ?? false
-        let processes = Self.parseStringList(result.atIndex(3))
-        let contents = result.atIndex(4)?.stringValue ?? ""
+        let tabTTY = (result.atIndex(2)?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tabTTY.isEmpty else { return nil }
+        if let expectedTTY, tabTTY != expectedTTY {
+            return nil
+        }
+        let isBusy = result.atIndex(3)?.booleanValue ?? false
+        let processes = Self.parseStringList(result.atIndex(4))
+        let contents = result.atIndex(5)?.stringValue ?? ""
+        let sessionID = scriptExecutor == nil ? Self.ttySessionIdentifier(for: tabTTY) : nil
         return TerminalTabObservation(
             windowID: windowID,
+            tty: tabTTY,
+            sessionID: sessionID,
             windowName: winName,
             isBusy: isBusy,
             processes: processes,
@@ -2029,30 +2125,91 @@ final class TerminalManager: NSObject, ObservableObject {
         )
     }
 
-    func sendWatchdogInput(windowID: Int, text: String) -> String? {
-        guard windowID > 0 else { return "无效的终端窗口 ID" }
+    func sendWatchdogInput(target: TerminalTabTarget, text: String) -> String? {
+        guard target.windowID > 0 else { return "无效的终端窗口 ID" }
+        let trimmedTTY = target.tty.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTTY.isEmpty else { return "缺少目标终端标签页 TTY 身份" }
+        guard let expectedAgent = target.agentProcess, !expectedAgent.isEmpty else {
+            return "未确认目标终端正在运行受支持的 Agent"
+        }
         guard scriptExecutor != nil || terminalApplication() != nil else {
             return "Terminal 未运行"
         }
-        let escaped = text
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
+        if scriptExecutor == nil, let expectedSession = target.sessionID {
+            guard Self.ttySessionIdentifier(for: trimmedTTY) == expectedSession else {
+                return "目标标签页底层会话已重建或变更，已取消自动输入"
+            }
+        }
+        let escapedText = Self.escapeAppleScriptString(text)
+        let escapedTTY = Self.escapeAppleScriptString(trimmedTTY)
         let source = """
         tell application id "com.apple.Terminal"
-            if not (exists (first window whose id is \(windowID))) then
+            if not (exists (first window whose id is \(target.windowID))) then
+                return {"未找到目标终端窗口", {}}
+            end if
+            set targetWindow to first window whose id is \(target.windowID)
+            if (count of tabs of targetWindow) is 0 then
+                return {"目标终端窗口没有可用标签页", {}}
+            end if
+            set matchedTabs to (every tab of targetWindow whose tty is "\(escapedTTY)")
+            if (count of matchedTabs) is not 1 then
+                return {"未找到绑定的目标终端标签页", {}}
+            end if
+            set targetTab to item 1 of matchedTabs
+            if not (selected of targetTab) then
+                return {"当前窗口已切换到其他标签页，已取消向旧会话发送输入", {}}
+            end if
+            if (tty of selected tab of targetWindow) is not "\(escapedTTY)" then
+                return {"当前活动标签页身份不匹配，已取消发送", {}}
+            end if
+            set tabProcs to processes of targetTab
+            if (count of tabProcs) is 0 then
+                return {"无法确认目标标签页进程列表", {}}
+            end if
+            return {"READY", tabProcs}
+        end tell
+        """
+        guard let preflight = executeAppleScript(source),
+              preflight.descriptorType == typeAEList,
+              preflight.numberOfItems >= 2 else {
+            return "Terminal 自动化校验调用失败"
+        }
+        let status = preflight.atIndex(1)?.stringValue ?? "校验失败"
+        guard status == "READY" else {
+            return status
+        }
+        let liveProcs = Self.parseStringList(preflight.atIndex(2))
+        let checkObs = TerminalTabObservation(
+            windowID: target.windowID,
+            tty: trimmedTTY,
+            sessionID: target.sessionID,
+            windowName: expectedAgent,
+            isBusy: true,
+            processes: liveProcs,
+            contents: ""
+        )
+        guard TerminalHealthAnalyzer.supportedRecoveryAgent(from: checkObs) == expectedAgent else {
+            return "目标标签页运行进程已不再是 \(expectedAgent)，已取消发送"
+        }
+        let writeSource = """
+        tell application id "com.apple.Terminal"
+            if not (exists (first window whose id is \(target.windowID))) then
                 return "未找到目标终端窗口"
             end if
-            set targetWindow to first window whose id is \(windowID)
-            if (count of tabs of targetWindow) is 0 then
-                return "目标终端窗口没有可用标签页"
+            set targetWindow to first window whose id is \(target.windowID)
+            set matchedTabs to (every tab of targetWindow whose tty is "\(escapedTTY)")
+            if (count of matchedTabs) is not 1 then
+                return "未找到绑定的目标终端标签页"
             end if
-            do script "\(escaped)" in selected tab of targetWindow
+            set targetTab to item 1 of matchedTabs
+            if not (selected of targetTab) then
+                return "当前窗口已切换到其他标签页，已取消发送"
+            end if
+            do script "\(escapedText)" in targetTab
             return ""
         end tell
         """
-        guard let result = executeAppleScript(source) else {
+        guard let result = executeAppleScript(writeSource) else {
             return "Terminal 自动化调用失败"
         }
         let message = result.stringValue ?? ""
@@ -2078,8 +2235,12 @@ extension TerminalWatchdogController {
         controller.configure(
             dependencies: Dependencies(
                 listWindows: { TerminalManager.shared.readUserTerminalWindowSummaries() },
-                readWindow: { TerminalManager.shared.readWatchdogObservation(windowID: $0) },
-                sendInput: { TerminalManager.shared.sendWatchdogInput(windowID: $0, text: $1) },
+                readTab: { windowID, expectedTTY in
+                    TerminalManager.shared.readWatchdogObservation(windowID: windowID, expectedTTY: expectedTTY)
+                },
+                sendTabInput: { target, text in
+                    TerminalManager.shared.sendWatchdogInput(target: target, text: text)
+                },
                 syncMonitoredBadges: { TerminalManager.shared.setMonitoredWindowIDs($0) },
                 now: { Date() },
                 sleep: { seconds in

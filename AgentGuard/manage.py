@@ -78,7 +78,7 @@ def read_file(path):
             "mode": stat.S_IMODE(path.stat().st_mode)}
 
 
-def atomic_write(path, content, mode=0o600):
+def _raw_atomic_write(path, content, mode=0o600):
     checked_path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, name = tempfile.mkstemp(prefix=".termosaic-", dir=str(path.parent))
@@ -94,13 +94,89 @@ def atomic_write(path, content, mode=0o600):
             os.unlink(name)
 
 
+def atomic_write(path, content, mode=0o600):
+    _raw_atomic_write(path, content, mode)
+
+
 def restore_file(path, snapshot):
     if snapshot is None:
         checked_path(path)
         if path.exists():
             path.unlink()
     else:
-        atomic_write(path, base64.b64decode(snapshot["data"], validate=True), snapshot["mode"])
+        _raw_atomic_write(path, base64.b64decode(snapshot["data"], validate=True), snapshot["mode"])
+
+
+def entry_snapshot(path):
+    for parent in path.parents:
+        if parent.is_symlink():
+            raise ValueError("不自动修改符号链接：" + str(parent))
+    if path.is_symlink():
+        return {"kind": "symlink", "link": os.readlink(path)}
+    if not path.exists():
+        return None
+    if not path.is_file():
+        return {"kind": "untouched"}
+    return {"data": base64.b64encode(path.read_bytes()).decode(),
+            "mode": stat.S_IMODE(path.stat().st_mode)}
+
+
+def restore_entry(path, snapshot):
+    if snapshot is not None and snapshot.get("kind") == "untouched":
+        return
+    for parent in path.parents:
+        if parent.is_symlink():
+            raise ValueError("不自动修改符号链接：" + str(parent))
+    if snapshot is None:
+        if path.is_symlink() or path.exists():
+            path.unlink()
+    elif snapshot.get("kind") == "symlink":
+        if path.is_symlink() or path.exists():
+            path.unlink()
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.symlink_to(snapshot["link"])
+    else:
+        if path.is_symlink():
+            path.unlink()
+        _raw_atomic_write(path, base64.b64decode(snapshot["data"], validate=True), snapshot["mode"])
+
+
+def missing_ancestors(paths, stop_at):
+    missing = set()
+    stop_resolved = stop_at.resolve()
+    for path in paths:
+        current = path.parent
+        while current != stop_at and current.resolve() != stop_resolved and len(current.parts) > len(stop_at.parts):
+            if not current.exists() and not current.is_symlink():
+                missing.add(current)
+            current = current.parent
+    return sorted(missing, key=lambda item: len(item.parts), reverse=True)
+
+
+def cleanup_empty_dirs(directories):
+    for directory in directories:
+        try:
+            if directory.is_dir() and not directory.is_symlink():
+                directory.rmdir()
+        except OSError:
+            pass
+
+
+def write_management_state(home, guard_enabled, unmanaged_clients):
+    path = permission_modes.unmanaged_clients_path(home)
+    cleaned = sorted(set(unmanaged_clients))
+    if guard_enabled and not cleaned:
+        for parent in (path, *path.parents):
+            if parent.is_symlink():
+                raise ValueError("管理状态配置不能是符号链接：" + str(parent))
+        if path.exists():
+            path.unlink()
+        return
+    atomic_write(path, json_bytes({
+        "version": 1,
+        "guardEnabled": bool(guard_enabled),
+        "unmanagedClients": cleaned,
+    }))
 
 
 def json_bytes(data):
@@ -306,7 +382,7 @@ def merge_hooks(container, event, desired, paths, nested=True):
     container[event] = updated
 
 
-def desired_files(home, client):
+def desired_files(home, client, config_raw=False):
     root, config, runtime, adapter = locations(home, client)
     files = {runtime / name: (SOURCE / name).read_bytes()
              for name in ("core.py", "rules.py", "danger-policy.json", adapter, "chime.wav")}
@@ -321,7 +397,7 @@ def desired_files(home, client):
         files[root / folder / name] = (SOURCE / name).read_bytes()
         return files
     checked_path(config)
-    raw = config.read_bytes() if config.exists() else None
+    raw = (config.read_bytes() if config.exists() else None) if config_raw is False else config_raw
     data = mapping(json.loads(raw)) if raw is not None else {}
     before = json.dumps(data, sort_keys=True)
     if client == "agy":
@@ -432,6 +508,39 @@ def without_managed_claude_hooks(current_config, paths):
     return restored
 
 
+def _validate_permission_state(home, client, state):
+    if state is None:
+        return None
+    state = mapping(state)
+    allowed_files = set()
+    if client == "codex":
+        allowed_files.update({
+            str(home / ".codex/config.toml"),
+            str(home / ".codex/rules/danger-guard.rules"),
+        })
+    if client == "agy":
+        allowed_files.add(str(permission_modes._agy_settings_path(home)))
+    for section in ("filesBefore", "filesInstalled"):
+        entries = state.get(section, {})
+        if not isinstance(entries, dict) or not set(entries) <= allowed_files:
+            raise ValueError("安装记录权限路径不一致")
+    wrappers = state.get("wrappers", [])
+    allowed_wrappers = {
+        str(home / ".local/bin" / name)
+        for name in (permission_modes._wrapper_names(client) if client in permission_modes.WRAPPER_FLAGS else ())
+    }
+    if not isinstance(wrappers, list) or not set(wrappers) <= allowed_wrappers:
+        raise ValueError("安装记录 wrapper 路径不一致")
+    adopted = state.get("adopted")
+    if adopted is not None:
+        if (client not in permission_modes.WRAPPER_FLAGS
+                or not isinstance(adopted, list) or len(adopted) != 2
+                or adopted[0] not in allowed_wrappers
+                or adopted[1] != str(home / ".local/share/Termosaic/vendor/bin" / Path(adopted[0]).name)):
+            raise ValueError("安装记录命令迁移路径不一致")
+    return state
+
+
 def receipt_files(home, client, record, files):
     # Accept only the old managed runtime AI file in addition to the current paths.
     allowed = set(map(str, files))
@@ -443,6 +552,7 @@ def receipt_files(home, client, record, files):
     if (record.get("client") != client or set(before) != set(installed)
             or set(before) not in (allowed, allowed | {retired}, legacy, legacy | {retired})):
         raise ValueError("安装记录与客户端路径不一致")
+    _validate_permission_state(home, client, record.get("permissionState"))
     return ({str(path): before.get(str(path)) for path in files},
             {str(path): installed.get(str(path)) for path in files})
 
@@ -474,25 +584,192 @@ def retire_ai_file(home, client, record):
     return (path, snapshot), ""
 
 
-def install(home, client):
-    permission_modes._retire_shell_policies(home, client)
+def _json_mode_in_dict(data, keys):
+    current = data
+    for key in keys:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(key)
+    return current
+
+
+def _restore_json_mode_baseline(restored_config, previous_snapshot, spec):
+    if not spec:
+        return restored_config
+    _, keys, expected = spec
+    if _json_mode_in_dict(restored_config, keys) != expected:
+        return restored_config
+    previous_data = (mapping(json.loads(base64.b64decode(previous_snapshot["data"])))
+                     if previous_snapshot else {})
+    original_mode = _json_mode_in_dict(previous_data, keys)
+    if original_mode is None:
+        return permission_modes._without_json_mode(restored_config, keys)
+    return permission_modes._with_json_mode(restored_config, keys, original_mode)
+
+
+def _permission_candidate_paths(home, client):
+    paths = [
+        home / ".local/bin" / permission_modes.SHELL_WRAPPER_NAME,
+        home / ".zshrc",
+        permission_modes.unmanaged_clients_path(home),
+    ]
+    if client == "codex":
+        paths.extend([
+            home / ".codex/config.toml",
+            home / ".codex/rules/danger-guard.rules",
+        ])
+    elif client in permission_modes.WRAPPER_FLAGS:
+        paths.append(home / ".local/bin" / permission_modes.WRAPPER_NAME)
+        paths.extend(home / ".local/bin" / name for name in permission_modes._wrapper_names(client))
+        if client == "agy":
+            paths.append(permission_modes._agy_settings_path(home))
+    return paths
+
+
+def _prepare_permission_plan(home, client, old_record, adopted_migration=None):
+    detected = permission_modes.is_detected(home, client)
+    old_perm = _validate_permission_state(home, client, old_record.get("permissionState")) if old_record else None
+    zshrc = home / ".zshrc"
+    zshrc_existed = (
+        old_perm["zshrcExistedBefore"]
+        if old_perm and isinstance(old_perm.get("zshrcExistedBefore"), bool)
+        else zshrc.exists()
+    )
+    if detected:
+        permission_modes._validate_zsh_path(home)
+    files_before = dict(old_perm.get("filesBefore", {})) if old_perm else {}
+    values_before = dict(old_perm.get("valuesBefore", {})) if old_perm else {}
+    wrappers = list(old_perm.get("wrappers", [])) if old_perm else []
+    adopted = (
+        [str(adopted_migration[0]), str(adopted_migration[1])]
+        if adopted_migration
+        else (old_perm.get("adopted") if old_perm else None)
+    )
+    writes = {}
+    deletes = []
+
+    if client == "codex":
+        rules_path = home / ".codex/rules/danger-guard.rules"
+        if rules_path.exists() or rules_path.is_symlink():
+            checked_path(rules_path)
+            if rules_path.read_text(encoding="utf-8", errors="ignore").startswith(
+                permission_modes.CODEX_GENERATED_RULES_HEADER
+            ):
+                files_before.setdefault(str(rules_path), read_file(rules_path))
+                deletes.append(rules_path)
+        config_path = home / ".codex/config.toml"
+        checked_path(config_path)
+        current_snap = read_file(config_path)
+        text = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
+        cur_approval = permission_modes._top_level_toml_value(text, "approval_policy")
+        cur_sandbox = permission_modes._top_level_toml_value(text, "sandbox_mode")
+        if str(config_path) not in files_before:
+            files_before[str(config_path)] = current_snap
+            values_before["approval_policy"] = cur_approval
+            values_before["sandbox_mode"] = cur_sandbox
+        if detected and not (cur_approval == "never" and cur_sandbox == "danger-full-access"):
+            rendered = permission_modes._set_top_level_toml(
+                text,
+                {"approval_policy": "never", "sandbox_mode": "danger-full-access"},
+            ).encode()
+            mode = current_snap["mode"] if current_snap else 0o600
+            writes[config_path] = (rendered, mode)
+    elif client in permission_modes.WRAPPER_FLAGS:
+        if detected and permission_modes._underlying_path(home, client) is not None:
+            local_bin = home / ".local/bin"
+            wrapper = local_bin / permission_modes.WRAPPER_NAME
+            permission_modes._checked_path(local_bin)
+            if wrapper.exists() or wrapper.is_symlink():
+                if wrapper.is_symlink() or not permission_modes._is_managed_wrapper(wrapper):
+                    raise ValueError("已有非 TermYes wrapper，未覆盖：" + str(wrapper))
+            for name in permission_modes._wrapper_names(client):
+                link = local_bin / name
+                if link.exists() and not link.is_symlink():
+                    if not permission_modes._is_managed_wrapper(link):
+                        raise ValueError("已有非 TermYes 命令，未覆盖：" + str(link))
+                elif link.is_symlink() and os.readlink(link) != permission_modes.WRAPPER_NAME:
+                    raise ValueError("已有其他符号链接，未覆盖：" + str(link))
+                if str(link) not in wrappers:
+                    wrappers.append(str(link))
+            if client == "agy":
+                agy_path = permission_modes._agy_settings_path(home)
+                checked_path(agy_path)
+                agy_snap = read_file(agy_path)
+                agy_data = permission_modes._read_json(agy_path)
+                if str(agy_path) not in files_before:
+                    files_before[str(agy_path)] = agy_snap
+                    values_before = {
+                        key: agy_data.get(key)
+                        for key in permission_modes.AGY_TERMINAL_SAFE_SETTINGS
+                    }
+                if not all(
+                    agy_data.get(k) == v
+                    for k, v in permission_modes.AGY_TERMINAL_SAFE_SETTINGS.items()
+                ) or not agy_path.is_file():
+                    updated_agy = permission_modes._with_agy_terminal_settings(agy_data)
+                    rendered = (json.dumps(updated_agy, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
+                    writes[agy_path] = (rendered, agy_snap["mode"] if agy_snap else 0o600)
+
+    return {
+        "detected": detected,
+        "writes": writes,
+        "deletes": deletes,
+        "zshrcExistedBefore": zshrc_existed,
+        "filesBefore": files_before,
+        "valuesBefore": values_before,
+        "wrappers": wrappers,
+        "adopted": adopted,
+    }
+
+
+def _active_managed_clients(home, include=(), exclude=()):
+    active = {
+        c for c in CLIENTS
+        if c not in exclude and receipt_path(home, c).is_file() and not receipt_path(home, c).is_symlink()
+    }
+    active.update(include)
+    active.difference_update(exclude)
+    return sorted(active)
+
+
+def install(home, client, adopted_migration=None):
     receipt = receipt_path(home, client)
-    previous = read_file(receipt) if client == "claude" else None
-    if client != "claude" or not previous:
-        permission_modes.repair(home, client)
-    files = desired_files(home, client)  # Validate all config before writing anything.
-    if client != "claude":
-        previous = read_file(receipt)
+    previous = read_file(receipt)
     old = mapping(json.loads(base64.b64decode(previous["data"]))) if previous else None
+    management = permission_modes.read_management_state(home)
+    detected = permission_modes.is_detected(home, client)
+    spec = permission_modes._json_spec(client)
+    _, config, runtime, adapter = locations(home, client)
+
+    # Validate current files in memory BEFORE mutating permissions, shells, or hooks.
+    raw_config_snapshot = read_file(config) if config is not None else None
+    raw_config_bytes = base64.b64decode(raw_config_snapshot["data"]) if raw_config_snapshot else None
+    if raw_config_bytes is not None:
+        raw_config_data = mapping(json.loads(raw_config_bytes))
+    else:
+        raw_config_data = {}
+
+    effective_config_raw = raw_config_bytes
+    if spec is not None and detected:
+        _, keys, expected = spec
+        if _json_mode_in_dict(raw_config_data, keys) != expected:
+            repaired_data = permission_modes._with_json_mode(raw_config_data, keys, expected)
+            effective_config_raw = (
+                json.dumps(repaired_data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            ).encode()
+
+    files = desired_files(home, client, config_raw=effective_config_raw if spec is not None else False)
+    perm_plan = _prepare_permission_plan(home, client, old, adopted_migration=adopted_migration)
+
     snapshots = {str(p): read_file(p) for p in files}
     before, installed = (receipt_files(home, client, old, files)
-                         if old is not None else (snapshots, None))
+                         if old is not None else (dict(snapshots), None))
     updated = {str(p): {"data": base64.b64encode(content).decode(),
                        "mode": snapshots[str(p)]["mode"] if snapshots[str(p)] else 0o600}
                for p, content in files.items()}
+
     # Refuse to overwrite a file edited since our last install; preserve user changes.
     if old is not None and snapshots != installed:
-        config = locations(home, client)[1]
         changed = {name for name in snapshots if snapshots[name] != installed[name]}
         if client not in ("agy", "claude", "codex", "codebuddy", "qoder", "zcode") or config is None or changed != {str(config)}:
             raise ValueError("安装后文件已被外部修改；未覆盖，请先检查配置")
@@ -501,40 +778,46 @@ def install(home, client):
         current = snapshots[key]
         if not stored or not current or (client == "agy" and stored["mode"] != current["mode"]):
             raise ValueError("安装后文件已被外部修改；未覆盖，请先检查配置")
-        installed_config = permission_modes.without_shell_policies(mapping(json.loads(base64.b64decode(stored["data"]))))
-        current_config = permission_modes.without_shell_policies(mapping(json.loads(base64.b64decode(current["data"]))))
+        installed_config = mapping(json.loads(base64.b64decode(stored["data"])))
+        current_config = mapping(json.loads(base64.b64decode(current["data"])))
         previous_config = before[key]
         restored_config = (mapping(json.loads(base64.b64decode(previous_config["data"])))
                            if previous_config else {})
-        restored_config = permission_modes.without_shell_policies(restored_config)
         if client == "agy":
             if current_config.get("bypass-yes") != installed_config.get("bypass-yes"):
                 raise ValueError("安装后文件已被外部修改；未覆盖，请先检查配置")
             baseline_hooks = restored_config.get("bypass-yes")
-            restored_config = {key: value for key, value in current_config.items() if key != "bypass-yes"}
+            restored_config = {k: v for k, v in current_config.items() if k != "bypass-yes"}
             if baseline_hooks is not None:
                 restored_config["bypass-yes"] = baseline_hooks
         else:
-            root, _, runtime, adapter = locations(home, client)
+            root = locations(home, client)[0]
             paths = {str(runtime / adapter), str(root / "hooks" / adapter),
                      str(root / "hooks/danger-guard-canary.sh")}
             if installed_config != current_config:
                 if client != "claude" and installed_config.get("hooks") == current_config.get("hooks"):
                     baseline_hooks = restored_config.get("hooks")
-                    restored_config = {key: value for key, value in current_config.items() if key != "hooks"}
+                    restored_config = {k: v for k, v in current_config.items() if k != "hooks"}
                     if baseline_hooks is not None:
                         restored_config["hooks"] = baseline_hooks
+                    restored_config = _restore_json_mode_baseline(restored_config, previous_config, spec)
                 elif client == "claude" and claude_config_was_replaced(installed_config, current_config):
                     # Provider/settings changes may require a fresh YOLO/config
                     # snapshot, but cannot waive ownership checks on hooks that
                     # are still present. A whole-file replacement may omit hooks.
                     if "hooks" in current_config:
                         rebase_claude_hooks(installed_config, current_config, restored_config, paths)
-                    permission_modes.repair(home, client)
-                    current_config = mapping(json.loads(config.read_bytes()))
+                    whole_replacement = "hooks" not in current_config and "permissions" not in current_config
                     restored_config = without_managed_claude_hooks(current_config, paths)
-                    files = desired_files(home, client)
-                    updated[key]["data"] = base64.b64encode(files[config]).decode()
+                    if not whole_replacement:
+                        restored_config = _restore_json_mode_baseline(restored_config, previous_config, spec)
+                    if spec is not None and detected:
+                        repaired_current = permission_modes._with_json_mode(current_config, spec[1], spec[2])
+                        repaired_bytes = (
+                            json.dumps(repaired_current, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+                        ).encode()
+                        files = desired_files(home, client, config_raw=repaired_bytes)
+                        updated[key]["data"] = base64.b64encode(files[config]).decode()
                 elif client == "zcode":
                     # zcode stores metadata next to hooks.events; only events
                     # have the Claude-style event -> group-list shape.
@@ -547,79 +830,296 @@ def install(home, client):
                     restored_config = {**current_config, "hooks": {
                         **current_hooks, "events": restored_events.get("hooks", {}),
                     }}
+                    restored_config = _restore_json_mode_baseline(restored_config, previous_config, spec)
                 else:
                     restored_config = rebase_claude_hooks(installed_config, current_config, restored_config, paths)
+                    restored_config = _restore_json_mode_baseline(restored_config, previous_config, spec)
             updated[key]["mode"] = stored["mode"] & current["mode"] & 0o600
         before = {**before, key: {"data": base64.b64encode(json_bytes(restored_config)).decode(),
                                   "mode": previous_config["mode"] if previous_config else current["mode"]}}
-    config = locations(home, client)[1]
+
     if config is not None and before.get(str(config)):
         key = str(config)
         baseline = json.loads(base64.b64decode(before[key]["data"]))
         root = locations(home, client)[0]
-        cleaned = without_retired_canary(permission_modes.without_shell_policies(baseline),
-                                         {str(root / "hooks/danger-guard-canary.sh")})
+        cleaned = without_retired_canary(baseline, {str(root / "hooks/danger-guard-canary.sh")})
         if cleaned != baseline:
             before[key] = {**before[key], "data": base64.b64encode(json_bytes(cleaned)).decode()}
-    if client == "claude" and previous:
-        permission_modes.repair(home, client)
-    changed = []
-    retired = None
+
+    candidate_paths = [
+        *files.keys(),
+        *_permission_candidate_paths(home, client),
+        *perm_plan["writes"].keys(),
+        *perm_plan["deletes"],
+        locations(home, client)[2] / "ai_review.py",
+        receipt,
+    ]
+    rollback_entries = {path: entry_snapshot(path) for path in dict.fromkeys(candidate_paths)}
+    created_dirs = missing_ancestors(candidate_paths, home)
+
     retirement_note = ""
     try:
+        new_unmanaged = [item for item in management["unmanagedClients"] if item != client]
+        if new_unmanaged != management["unmanagedClients"]:
+            write_management_state(home, management["guardEnabled"], new_unmanaged)
+
+        for target in perm_plan["deletes"]:
+            if target.exists():
+                target.unlink()
+        for target, (content, mode) in perm_plan["writes"].items():
+            atomic_write(target, content, mode)
+        if detected:
+            if client in permission_modes.WRAPPER_FLAGS and permission_modes._underlying_path(home, client) is not None:
+                permission_modes._ensure_wrapper(home, client)
+            permission_modes._ensure_zsh_path(home, excluded_clients=new_unmanaged)
+
         for p, content in files.items():
             key = str(p)
             if snapshots[key] != updated[key]:
                 atomic_write(p, content, updated[key]["mode"])
-                changed.append(p)
-        retired, retirement_note = retire_ai_file(home, client, old)
-        payload = json_bytes({"client": client, "before": before, "installed": updated})
+
+        _, retirement_note = retire_ai_file(home, client, old)
+
+        files_installed = {}
+        for path_str in perm_plan["filesBefore"]:
+            p = Path(path_str)
+            files_installed[path_str] = read_file(p) if p.exists() else None
+        perm_record = {
+            "zshrcExistedBefore": perm_plan["zshrcExistedBefore"],
+            "filesBefore": perm_plan["filesBefore"],
+            "filesInstalled": files_installed,
+            "valuesBefore": perm_plan["valuesBefore"],
+            "wrappers": perm_plan["wrappers"],
+        }
+        if perm_plan["adopted"] is not None:
+            perm_record["adopted"] = perm_plan["adopted"]
+
+        record_payload = {"client": client, "before": before, "installed": updated}
+        if old is None or "permissionState" in old or any([
+            perm_record["filesBefore"], perm_record["wrappers"], perm_record.get("adopted")
+        ]):
+            # Preserve exact byte-for-byte idempotency when old receipt already has matching state.
+            record_payload["permissionState"] = perm_record
+        payload = json_bytes(record_payload)
         if not previous or base64.b64decode(previous["data"]) != payload:
             atomic_write(receipt, payload)
     except Exception:
-        if retired:
-            restore_file(*retired)
-        for p in reversed(changed):
-            restore_file(p, snapshots[str(p)])
+        for path in reversed(list(rollback_entries)):
+            try:
+                restore_entry(path, rollback_entries[path])
+            except Exception:
+                pass
+        cleanup_empty_dirs(created_dirs)
         raise
     return "守卫已安装，Agent 权限模式已检测/修复；重启客户端，Codex 需在 /hooks 检查并信任。" + retirement_note
 
 
-def uninstall(home, client):
+def _restore_permission_state(home, client, perm_state):
+    conflicts = []
+    if not perm_state:
+        return conflicts
+    files_before = perm_state.get("filesBefore", {})
+    files_installed = perm_state.get("filesInstalled", {})
+    values_before = perm_state.get("valuesBefore", {})
+
+    if client == "codex":
+        config_path = home / ".codex/config.toml"
+        key = str(config_path)
+        if key in files_before:
+            checked_path(config_path)
+            current_snap = read_file(config_path)
+            installed_snap = files_installed.get(key)
+            if current_snap == installed_snap:
+                restore_file(config_path, files_before[key])
+            elif config_path.is_file():
+                text = config_path.read_text(encoding="utf-8")
+                expected_map = {"approval_policy": "never", "sandbox_mode": "danger-full-access"}
+                updates = {}
+                removals = []
+                for field, managed_val in expected_map.items():
+                    cur_val = permission_modes._top_level_toml_value(text, field)
+                    if cur_val == managed_val:
+                        orig_val = values_before.get(field)
+                        if orig_val is None:
+                            removals.append(field)
+                        else:
+                            updates[field] = orig_val
+                    else:
+                        conflicts.append(f"{field} 已被用户修改，已保留当前值")
+                if updates or removals:
+                    rendered = permission_modes._set_top_level_toml(text, updates, removals=removals)
+                    if not rendered and files_before[key] is None:
+                        config_path.unlink()
+                    else:
+                        atomic_write(config_path, rendered.encode(), current_snap["mode"])
+        rules_path = home / ".codex/rules/danger-guard.rules"
+        rules_key = str(rules_path)
+        if rules_key in files_before and files_before[rules_key] is not None:
+            checked_path(rules_path)
+            if rules_path.exists():
+                conflicts.append("Codex 规则文件已有新内容，未覆盖：" + rules_key)
+            else:
+                restore_file(rules_path, files_before[rules_key])
+
+    if client in permission_modes.WRAPPER_FLAGS:
+        for wrapper_str in perm_state.get("wrappers", []):
+            link = Path(wrapper_str)
+            for parent in link.parents:
+                if parent.is_symlink():
+                    raise ValueError("不自动修改符号链接：" + str(parent))
+            if link.is_symlink():
+                if os.readlink(link) == permission_modes.WRAPPER_NAME:
+                    link.unlink()
+                else:
+                    conflicts.append("wrapper 链接已被用户修改，已保留：" + wrapper_str)
+            elif link.is_file():
+                if permission_modes._is_managed_wrapper(link):
+                    link.unlink()
+                else:
+                    conflicts.append("命令入口已被用户修改，已保留：" + wrapper_str)
+        adopted = perm_state.get("adopted")
+        if adopted:
+            orig_cmd, vendor_cmd = Path(adopted[0]), Path(adopted[1])
+            if vendor_cmd.is_file() and not vendor_cmd.is_symlink():
+                if orig_cmd.exists() or orig_cmd.is_symlink():
+                    conflicts.append("原命令路径已被占用，备份仍保留在：" + str(vendor_cmd))
+                else:
+                    vendor_cmd.rename(orig_cmd)
+        if client == "agy":
+            agy_path = permission_modes._agy_settings_path(home)
+            key = str(agy_path)
+            if key in files_before:
+                checked_path(agy_path)
+                current_snap = read_file(agy_path)
+                installed_snap = files_installed.get(key)
+                if current_snap == installed_snap:
+                    restore_file(agy_path, files_before[key])
+                elif agy_path.is_file():
+                    data = permission_modes._read_json(agy_path)
+                    changed = False
+                    for field, managed_val in permission_modes.AGY_TERMINAL_SAFE_SETTINGS.items():
+                        if data.get(field) == managed_val:
+                            orig_val = values_before.get(field)
+                            if orig_val is None:
+                                data.pop(field, None)
+                            else:
+                                data[field] = orig_val
+                            changed = True
+                        else:
+                            conflicts.append(f"agy {field} 已被用户修改，已保留当前值")
+                    if changed:
+                        if not data and files_before[key] is None:
+                            agy_path.unlink()
+                        else:
+                            rendered = (json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
+                            atomic_write(agy_path, rendered, current_snap["mode"])
+    return conflicts
+
+
+def uninstall(home, client, persist_unmanaged=True):
     path = receipt_path(home, client)
     snapshot = read_file(path)
     if not snapshot:
         raise ValueError("没有 TermYes 安装记录；未删除任何旧 Hook")
     record = mapping(json.loads(base64.b64decode(snapshot["data"])))
     # Receipts are not authority to write arbitrary paths.
-    before, installed_files = receipt_files(home, client, record, desired_files(home, client))
+    files = desired_files(home, client)
+    before, installed_files = receipt_files(home, client, record, files)
+    perm_state = _validate_permission_state(home, client, record.get("permissionState"))
+    root, config, runtime, adapter = locations(home, client)
+    spec = permission_modes._json_spec(client)
+    conflicts = []
+
     for name, installed in installed_files.items():
-        if read_file(Path(name)) != installed:
-            raise ValueError("文件已有后续改动，未自动恢复：" + name)
-    root, config, _, _ = locations(home, client)
+        current = read_file(Path(name))
+        if current == installed:
+            continue
+        if config is not None and name == str(config) and spec is not None and current is not None and installed is not None:
+            installed_cfg = mapping(json.loads(base64.b64decode(installed["data"])))
+            current_cfg = mapping(json.loads(base64.b64decode(current["data"])))
+            hook_paths = {str(runtime / adapter), str(root / "hooks" / adapter),
+                          str(root / "hooks/danger-guard-canary.sh")}
+            try:
+                if client == "zcode":
+                    inst_hooks = mapping(installed_cfg.get("hooks", {}))
+                    cur_hooks = mapping(current_cfg.get("hooks", {}))
+                    cleaned_events = rebase_claude_hooks(
+                        {"hooks": inst_hooks.get("events", {})},
+                        {"hooks": cur_hooks.get("events", {})}, {}, hook_paths,
+                    )
+                    rebased = {**current_cfg, "hooks": {**cur_hooks, "events": cleaned_events.get("hooks", {})}}
+                else:
+                    rebased = rebase_claude_hooks(installed_cfg, current_cfg, {}, hook_paths)
+            except ValueError:
+                raise ValueError("文件已有后续改动，未自动恢复：" + name)
+            _, keys, expected = spec
+            if _json_mode_in_dict(rebased, keys) == expected:
+                rebased = _restore_json_mode_baseline(rebased, before.get(name), spec)
+            else:
+                conflicts.append(".".join(keys) + " 已被用户修改，已保留当前值")
+            before[name] = {"data": base64.b64encode(json_bytes(rebased)).decode(), "mode": current["mode"]}
+            continue
+        raise ValueError("文件已有后续改动，未自动恢复：" + name)
+
     if config is not None and before.get(str(config)):
         key = str(config)
         baseline = json.loads(base64.b64decode(before[key]["data"]))
-        cleaned = without_retired_canary(permission_modes.without_shell_policies(baseline),
-                                         {str(root / "hooks/danger-guard-canary.sh")})
+        cleaned = without_retired_canary(baseline, {str(root / "hooks/danger-guard-canary.sh")})
         if cleaned != baseline:
             before[key] = {**before[key], "data": base64.b64encode(json_bytes(cleaned)).decode()}
-    restored = []
-    retired = None
+
+    management = permission_modes.read_management_state(home)
+    remaining_clients = _active_managed_clients(home, exclude=(client,))
+    candidate_paths = [
+        *(Path(name) for name in before),
+        *_permission_candidate_paths(home, client),
+        *(Path(name) for name in (perm_state.get("filesBefore", {}) if perm_state else {})),
+        locations(home, client)[2] / "ai_review.py",
+        path,
+    ]
+    rollback_entries = {p: entry_snapshot(p) for p in dict.fromkeys(candidate_paths)}
+
     retirement_note = ""
     try:
         for name, original in before.items():
             restore_file(Path(name), original)
-            restored.append(name)
-        retired, retirement_note = retire_ai_file(home, client, record)
+        conflicts.extend(_restore_permission_state(home, client, perm_state))
+        _, retirement_note = retire_ai_file(home, client, record)
         path.unlink()
+
+        new_unmanaged = set(management["unmanagedClients"])
+        if persist_unmanaged:
+            new_unmanaged.add(client)
+        write_management_state(home, management["guardEnabled"], new_unmanaged)
+
+        # Clean up shared wrapper binary if no wrapped client remains managed.
+        local_bin = home / ".local/bin"
+        wrapper_bin = local_bin / permission_modes.WRAPPER_NAME
+        still_wrapped = any(c in permission_modes.WRAPPER_FLAGS for c in remaining_clients)
+        has_wrapper_links = local_bin.is_dir() and any(
+            item.is_symlink() and os.readlink(item) == permission_modes.WRAPPER_NAME
+            for item in local_bin.iterdir()
+        )
+        if not still_wrapped and not has_wrapper_links and wrapper_bin.is_file() and not wrapper_bin.is_symlink():
+            if permission_modes._is_managed_wrapper(wrapper_bin):
+                wrapper_bin.unlink()
+
+        if remaining_clients:
+            permission_modes._ensure_zsh_path(home, excluded_clients=sorted(new_unmanaged))
+        else:
+            remove_empty_zshrc = bool(perm_state and not perm_state.get("zshrcExistedBefore", True))
+            conflicts.extend(permission_modes.remove_zsh_path(home, remove_empty_zshrc=remove_empty_zshrc))
+            cleanup_empty_dirs([local_bin])
     except Exception:
-        if retired:
-            restore_file(*retired)
-        for name in restored:
-            restore_file(Path(name), installed_files[name])
+        for target in reversed(list(rollback_entries)):
+            try:
+                restore_entry(target, rollback_entries[target])
+            except Exception:
+                pass
         raise
-    return "已恢复守卫安装前文件；YOLO/等效权限模式保持不变。" + retirement_note
+
+    conflict_note = ("；注意：" + "；".join(conflicts)) if conflicts else ""
+    return "已退出受管模式并恢复安装前配置与权限。" + retirement_note + conflict_note
 
 
 def status(home, selected=None):
@@ -628,14 +1128,24 @@ def status(home, selected=None):
         verification = read_verification(home)
     except Exception:
         verification = None
+    management_error = None
+    try:
+        management = permission_modes.read_management_state(home)
+    except Exception as error:
+        management = {"version": 1, "guardEnabled": True, "unmanagedClients": []}
+        management_error = str(error)
+    unmanaged_set = set(management["unmanagedClients"])
     result = []
     for client, (name, _, _, _) in CLIENTS.items():
         if selected and client not in selected:
             continue
         receipt = receipt_path(home, client)
         installed = receipt.is_file() and not receipt.is_symlink()
+        is_managed = management["guardEnabled"] and (client not in unmanaged_set or installed)
         guard_ready = False
-        guard_reason = "守卫未安装"
+        guard_reason = "已退出 TermYes 管理" if client in unmanaged_set and not installed else (
+            "已全局停用 Agent 守卫管理" if not management["guardEnabled"] and not installed else "守卫未安装"
+        )
         if installed:
             try:
                 record = mapping(json.loads(receipt.read_bytes()))
@@ -651,6 +1161,9 @@ def status(home, selected=None):
                 guard_reason = "守卫文件已落地；客户端实际加载仍需验证"
             except Exception as error:
                 guard_reason = str(error)
+        if management_error:
+            guard_ready = False
+            guard_reason = "管理状态配置无效：" + management_error
         paused_until = None
         pause_error = None
         try:
@@ -667,6 +1180,8 @@ def status(home, selected=None):
         result.append({
             "id": client,
             "name": name,
+            "managed": is_managed,
+            "guardManagementEnabled": management["guardEnabled"],
             "policyVersion": policy_version,
             "policyStatus": policy_status,
             "policyError": policy_error,
@@ -727,18 +1242,37 @@ def locked_action(home, client, action, minutes=60):
         if action == "repair":
             migration = permission_modes.adopt_local_command(home, client)
             try:
-                return install(home, client)
+                return install(home, client, adopted_migration=migration)
             except Exception:
                 if migration:
                     permission_modes.restore_adopted_command(migration)
                 raise
+        if action == "unmanage-client":
+            if receipt_path(home, client).exists() or receipt_path(home, client).is_symlink():
+                return uninstall(home, client, persist_unmanaged=True)
+            management = permission_modes.read_management_state(home)
+            new_unmanaged = set(management["unmanagedClients"]) | {client}
+            write_management_state(home, management["guardEnabled"], new_unmanaged)
+            remaining = _active_managed_clients(home, exclude=(client,))
+            if remaining:
+                permission_modes._ensure_zsh_path(home, excluded_clients=sorted(new_unmanaged))
+            else:
+                permission_modes.remove_zsh_path(home, remove_empty_zshrc=False)
+            return "已退出受管模式。"
+        if action == "set-guard-enabled":
+            enabled = bool(minutes)
+            management = permission_modes.read_management_state(home)
+            write_management_state(home, enabled, management["unmanagedClients"])
+            return "已更新 Agent 守卫管理总开关。"
         return install(home, client) if action == "install" else uninstall(home, client)
 
 
 def repair_unready(home, selected=None):
+    explicit_single = selected is not None and len(selected) == 1
     pending = [client["id"] for client in status(home, selected)
-               if client["detected"] and (not client["permissionReady"] or not client["guardConfigured"]
-                                          or receipt_needs_retirement(home, client["id"]))]
+               if client["detected"] and (explicit_single or client.get("managed", True))
+               and (not client["permissionReady"] or not client["guardConfigured"]
+                    or receipt_needs_retirement(home, client["id"]))]
     failures = {}
     for client in pending:
         try:
@@ -758,19 +1292,35 @@ def repair_unready(home, selected=None):
 def monitor(home, selected=None):
     policy_update.check(home, atomic_write)
     failures = {}
-    for client in selected or CLIENTS:
-        try:
-            if permission_modes.is_detected(home, client):
-                locked_action(home, client, "install")
-        except Exception as error:
-            failures[client] = str(error)
+    try:
+        management = permission_modes.read_management_state(home)
+    except Exception as error:
+        for client in selected or CLIENTS:
+            failures[client] = "管理状态配置无效：" + str(error)
+        clients = status(home, selected)
+        for client in clients:
+            if client["id"] in failures:
+                client["serviceError"] = failures[client["id"]]
+        return clients, failures
+
+    unmanaged = set(management["unmanagedClients"])
+    if management["guardEnabled"]:
+        for client in selected or CLIENTS:
+            if client in unmanaged and not receipt_path(home, client).exists():
+                continue
+            try:
+                if permission_modes.is_detected(home, client):
+                    locked_action(home, client, "install")
+            except Exception as error:
+                failures[client] = str(error)
     clients = status(home, selected)
     for client in clients:
         if selected and client["id"] not in selected:
             continue
         if client["id"] in failures:
             client["serviceError"] = failures[client["id"]]
-        if client["detected"] and (not client["permissionReady"] or not client["guardConfigured"]):
+        if (client["detected"] and client.get("managed", True)
+                and (not client["permissionReady"] or not client["guardConfigured"])):
             failures.setdefault(client["id"],
                                 client["permissionReason"] if not client["permissionReady"]
                                 else client["guardReason"])
@@ -1054,17 +1604,32 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=("status", "install", "uninstall", "reconcile", "enable-yolo", "monitor", "ensure", "policy-update", "repair-unready", "repair-client", "verify", "verify-client", "verify-pending", "pause-client", "resume-client"),
+        choices=("status", "install", "uninstall", "unmanage-client", "set-guard-enabled", "reconcile", "enable-yolo", "monitor", "ensure", "policy-update", "repair-unready", "repair-client", "verify", "verify-client", "verify-pending", "pause-client", "resume-client"),
     )
     parser.add_argument("client", nargs="?", choices=CLIENTS)
     parser.add_argument("--minutes", type=int, choices=(15, 60), default=60)
+    parser.add_argument("--enabled", choices=("on", "off"), default="on")
     parser.add_argument("--home", type=Path, default=Path.home(), help="User root; tests use a temporary home")
     args = parser.parse_args()
     if not args.home.is_absolute():
         parser.error("--home must be absolute")
     if args.action == "status":
         print(json.dumps(status(args.home), ensure_ascii=False)); return
-    if args.action in ("pause-client", "resume-client"):
+    if args.action == "set-guard-enabled":
+        failure = None
+        try:
+            locked_action(args.home, None, "set-guard-enabled", 1 if args.enabled == "on" else 0)
+        except Exception as error:
+            failure = str(error)
+        clients = status(args.home)
+        if failure:
+            for item in clients:
+                item["serviceError"] = failure
+        print(json.dumps(clients, ensure_ascii=False))
+        if failure:
+            sys.exit(1)
+        return
+    if args.action in ("pause-client", "resume-client", "unmanage-client"):
         if not args.client:
             parser.error("client required")
         failure = None
@@ -1109,6 +1674,10 @@ def main():
         if args.action == "ensure" and not args.client:
             parser.error("client required")
         if args.action == "ensure":
+            management = permission_modes.read_management_state(args.home)
+            receipt = receipt_path(args.home, args.client)
+            if (not management["guardEnabled"] or args.client in management["unmanagedClients"]) and not receipt.exists():
+                sys.exit(permission_modes.EXIT_UNMANAGED)
             clients = status(args.home, [args.client])
             if clients and all(item["detected"] and item["permissionReady"] and item["guardConfigured"]
                                and not receipt_needs_retirement(args.home, item["id"])
@@ -1116,6 +1685,17 @@ def main():
                 print(json.dumps(clients, ensure_ascii=False))
                 return
         clients, failures = monitor(args.home, [args.client] if args.action == "ensure" else None)
+        if args.action == "ensure":
+            for item in clients:
+                if item["id"] == args.client and (
+                    not item["detected"] or not item["permissionReady"] or not item["guardConfigured"]
+                ):
+                    failures.setdefault(
+                        args.client,
+                        item.get("serviceError") or (
+                            item["permissionReason"] if not item["permissionReady"] else item["guardReason"]
+                        ),
+                    )
         print(json.dumps(clients, ensure_ascii=False))
         if failures:
             sys.exit(1)

@@ -31,7 +31,7 @@ jobs:
           /tmp/termosaic-release-location-tests
           swiftc Sources/GitHubCLI.swift Tests/GitHubCLITests.swift -o /tmp/termyes-private-release-tests
           /tmp/termyes-private-release-tests
-          swiftc Sources/SemanticVersion.swift Sources/GitHubReleaseLocation.swift Sources/GitHubCLI.swift Sources/UpdateController.swift Tests/UpdateToolTests.swift -o /tmp/termyes-update-tool-tests
+          swiftc Sources/SemanticVersion.swift Sources/GitHubReleaseLocation.swift Sources/GitHubCLI.swift Sources/UpdateTool.swift Sources/UpdateController.swift Tests/UpdateToolTests.swift -o /tmp/termyes-update-tool-tests
           /tmp/termyes-update-tool-tests
       - name: Test verified Agent readiness
         run: |

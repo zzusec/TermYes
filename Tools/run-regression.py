@@ -21,7 +21,7 @@ def main():
         ('versions', ['Sources/SemanticVersion.swift', 'Tests/VersionTests.swift']),
         ('release-locations', ['Sources/SemanticVersion.swift', 'Sources/GitHubReleaseLocation.swift', 'Tests/ReleaseLocationTests.swift']),
         ('private-release-cli', ['Sources/GitHubCLI.swift', 'Tests/GitHubCLITests.swift']),
-        ('update-tools', ['Sources/SemanticVersion.swift', 'Sources/GitHubReleaseLocation.swift', 'Sources/GitHubCLI.swift', 'Sources/UpdateController.swift', 'Tests/UpdateToolTests.swift']),
+        ('update-tools', ['Sources/SemanticVersion.swift', 'Sources/GitHubReleaseLocation.swift', 'Sources/GitHubCLI.swift', 'Sources/UpdateTool.swift', 'Sources/UpdateController.swift', 'Tests/UpdateToolTests.swift']),
         ('scheduled-continue', ['Sources/ContinueSchedule.swift', 'Tests/ContinueScheduleTests.swift']),
         ('agent-readiness', ['Sources/AgentGuardController.swift', 'Tests/AgentGuardReadinessTests.swift']),
         ('login-items', ['Sources/LaunchAtLoginController.swift', 'Tests/LoginItemTests.swift']),

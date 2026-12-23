@@ -37,6 +37,7 @@ sources=(
   "$ROOT/Sources/SemanticVersion.swift"
   "$ROOT/Sources/GitHubReleaseLocation.swift"
   "$ROOT/Sources/GitHubCLI.swift"
+  "$ROOT/Sources/UpdateTool.swift"
   "$ROOT/Sources/GridLayout.swift"
   "$ROOT/Sources/WindowBadgeController.swift"
   "$ROOT/Sources/TerminalWatchdogController.swift"

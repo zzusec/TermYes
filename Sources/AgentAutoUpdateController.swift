@@ -55,29 +55,71 @@ struct AgentAutoUpdateReport: Decodable {
 
 @MainActor
 final class AgentAutoUpdateController: ObservableObject {
+    enum AutoUpdateMode: String, CaseIterable, Identifiable {
+        case apply
+        case checkOnly
+        case disabled
+
+        var id: String { rawValue }
+        var menuTitle: String {
+            switch self {
+            case .apply: return "自动检测并升级"
+            case .checkOnly: return "仅检测版本（不自动升级）"
+            case .disabled: return "关闭后台版本检测"
+            }
+        }
+    }
+
     static let shared = AgentAutoUpdateController()
     @Published private(set) var isRunning = false
     @Published private(set) var message = "每 30 分钟自动检测 Agent 与插件更新"
     @Published private(set) var lastRunDescription = "尚未检测"
     @Published private(set) var details = ""
     @Published private(set) var items: [AgentAutoUpdateReport.Item] = []
+    @Published private(set) var mode: AutoUpdateMode = {
+        let raw = UserDefaults.standard.string(forKey: "termyes.agentAutoUpdate.mode") ?? AutoUpdateMode.apply.rawValue
+        return AutoUpdateMode(rawValue: raw) ?? .apply
+    }()
     private var timer: Timer?
 
     var cliItems: [AgentAutoUpdateReport.Item] { items.filter { $0.target == "CLI" } }
 
+    func setMode(_ newMode: AutoUpdateMode) {
+        mode = newMode
+        UserDefaults.standard.set(newMode.rawValue, forKey: "termyes.agentAutoUpdate.mode")
+        if newMode == .disabled {
+            stop()
+            message = "已关闭后台 Agent 自动检测与升级"
+        } else {
+            if timer == nil {
+                let timer = Timer(timeInterval: 1800, target: self, selector: #selector(scheduledCheck), userInfo: nil, repeats: true)
+                RunLoop.main.add(timer, forMode: .common)
+                self.timer = timer
+            }
+            scheduledCheck()
+        }
+    }
+
     func start() {
+        guard mode != .disabled else {
+            message = "已关闭后台 Agent 自动检测与升级"
+            return
+        }
         guard timer == nil else { return }
-        runNow()
+        scheduledCheck()
         let timer = Timer(timeInterval: 1800, target: self, selector: #selector(scheduledCheck), userInfo: nil, repeats: true)
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
 
     func stop() { timer?.invalidate(); timer = nil }
-    func runNow() { run() }
+    func runNow() { run(checkOnly: false) }
     func scanVersions() { run(checkOnly: true) }
 
-    @objc private func scheduledCheck() { run() }
+    @objc private func scheduledCheck() {
+        guard mode != .disabled else { return }
+        run(checkOnly: mode == .checkOnly)
+    }
 
     private func run(checkOnly: Bool = false) {
         guard !isRunning else { return }

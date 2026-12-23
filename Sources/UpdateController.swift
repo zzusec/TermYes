@@ -312,7 +312,7 @@ final class UpdateController: NSObject, ObservableObject {
         }
     }
 
-    nonisolated static func runTool(_ path: String, _ arguments: [String]) -> (status: Int32, output: String, error: String) {
+    nonisolated static func runTool(_ path: String, _ arguments: [String], timeout: TimeInterval = 120) -> (status: Int32, output: String, error: String) {
         let files = FileManager.default
         let temporary = files.temporaryDirectory.appendingPathComponent("TermYes-update-tool-\(UUID().uuidString)")
         do {
@@ -326,22 +326,10 @@ final class UpdateController: NSObject, ObservableObject {
                     throw UpdateError.captureFailed
                 }
             }
-            let stdout = try FileHandle(forWritingTo: stdoutURL)
-            defer { try? stdout.close() }
-            let stderr = try FileHandle(forWritingTo: stderrURL)
-            defer { try? stderr.close() }
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: path)
-            process.arguments = arguments
-            process.standardInput = FileHandle.nullDevice
-            // Files cannot fill a pipe buffer while the parent waits for exit.
-            process.standardOutput = stdout
-            process.standardError = stderr
-            try process.run()
-            process.waitUntilExit()
+            let status = try UpdateTool.run(path, arguments, timeout: timeout, stdout: stdoutURL, stderr: stderrURL)
             let output = String(decoding: try Data(contentsOf: stdoutURL), as: UTF8.self)
             let error = String(decoding: try Data(contentsOf: stderrURL), as: UTF8.self)
-            return (process.terminationStatus, output, error.trimmingCharacters(in: .whitespacesAndNewlines))
+            return (status, output, error.trimmingCharacters(in: .whitespacesAndNewlines))
         } catch {
             return (127, "", error.localizedDescription)
         }
